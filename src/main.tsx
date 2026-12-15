@@ -108,7 +108,7 @@ function LeadDrawer({ lead, token, smtp, onClose, onUpdate }: {
         {statuses.map(status => <option key={status}>{status}</option>)}
       </select></label>
     </div>
-    {lead.urgent && <p className="notice">Priority homecare follow-up</p>}
+    {lead.urgent && <p className="notice">Priority home care or equipment follow-up</p>}
     <section className="detail-section">
       <h3>Contact details</h3>
       {lead.source_url && <p><a className="underline" href={lead.source_url} target="_blank" rel="noreferrer">
@@ -314,7 +314,7 @@ function App() {
         </section>
         <section className="queue" aria-label="Lead queue">
           <div className="queue-header">
-            <div><h2>Lead queue <span>{filtered.length}</span></h2><p>Priority homecare requests appear first.</p></div>
+            <div><h2>Lead queue <span>{filtered.length}</span></h2><p>Priority care and equipment requests appear first.</p></div>
             <div className="filters">
               <label className="search"><Search size={16}/><input placeholder="Search leads" aria-label="Search leads"
                 value={query} onChange={event => setQuery(event.target.value)}/></label>

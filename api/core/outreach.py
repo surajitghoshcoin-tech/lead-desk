@@ -7,15 +7,50 @@ from urllib.parse import quote
 import httpx
 from starlette.concurrency import run_in_threadpool
 
+from .configs import LeadDetails
+
 REAL_ESTATE_PROMPT = (
-    "Write in first person as the direct property owner offering a zero-brokerage sale. "
-    "Include the phrases 'direct owner' and 'zero brokerage', and invite a site visit. "
-    "Do not invent listings, prices, or prior contact."
+    "Treat the lead as an individual buyer or investor considering villas, apartments, or other residential property "
+    "for their own purchase. Qualify their budget, preferred location, residential property type and buying timeline. "
+    "Write in first person as the direct owner offering villas and apartments with zero brokerage, transparent pricing, "
+    "and zero agent commission. Invite them to schedule a direct site visit with you. "
+    "Do not invent listings, prices, purchase intent, or prior contact."
 )
 REAL_ESTATE_MESSAGE = (
-    "Hi, I’m the direct owner offering a property sale with zero brokerage. "
-    "Would you be open to a site visit? Please share a convenient date and time."
+    "Hi, I’m the direct owner offering villas and apartments with transparent pricing, "
+    "zero brokerage, and zero agent commission. If you’re looking to buy, we can arrange a "
+    "direct site visit together. Please share your preferred area, budget, and a convenient time."
 )
+
+
+def home_services_message(categories, *, urgent=False, discovered=False,
+                          equipment_requested=False, visit_requested=False):
+    if discovered:
+        opening = ("Hi, if you or a family member needs a nurse, an attendant, a doctor consultation "
+                   "at home, or medical equipment to rent or buy, our team can help.")
+        timing = "We’ll check availability and confirm a home visit or delivery window."
+    else:
+        requested = ", ".join(item.lower() for item in categories) if categories else "care or equipment at home"
+        opening = f"Hi, thanks for getting in touch. We’re here to help you or your family with {requested}."
+        if urgent:
+            opening = "We understand this is time-sensitive. " + opening
+        window = "a home visit or delivery window"
+        if visit_requested and not equipment_requested:
+            window = "a home visit window"
+        elif equipment_requested and not visit_requested:
+            window = "a home delivery window"
+        timing = (f"Once you share your area and when you need help, our scheduling team will "
+                  f"check availability and confirm {window}.")
+        if equipment_requested:
+            timing += " Please tell us whether you’d like to rent or buy the equipment."
+    try:
+        phone = LeadDetails.normalize_phone(os.getenv("CARE_SUPPORT_PHONE"))
+    except ValueError:
+        phone = None
+    support = (f"You can call or WhatsApp our team directly at {phone}."
+               if phone else "Reply with your number and let us know if you’d prefer a call or WhatsApp.")
+    emergency = " If you need immediate emergency assistance, contact your local emergency services." if urgent else ""
+    return f"{opening} {timing} {support}{emergency}"
 
 
 def whatsapp_url(phone, message):

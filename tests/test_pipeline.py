@@ -211,6 +211,9 @@ def test_discovery_falls_back_to_published_nominatim_contacts(client, monkeypatc
     items = client.get("/api/leads", headers=headers).json()["leads"]
     assert len(items) == 2 and items[0]["email"] == "clinic@example.com"
     assert items[0]["source_url"] == "https://www.openstreetmap.org/node/10"
+    assert "you or a family member" in items[0]["message"]
+    assert "partnership" not in items[0]["message"]
+    assert not items[0]["urgent"]
     assert items[1]["phone"] is items[1]["email"] is None
     assert "Lake Road" in items[1]["address"]
     assert client.post("/api/leads/discover", json=criteria, headers=headers).status_code == 503
@@ -296,11 +299,13 @@ def test_guardrails_and_urgent_order(client, monkeypatch):
         pytest.fail("Care intake must stay in the deterministic graph nodes")
 
     monkeypatch.setattr("api.core.graph.generate", unexpected_ai)
-    health = lead(client, "healthcare", service="Diagnostics", city="Pune",
+    health = lead(client, "healthcare", service="Doctor consultation at home", city="Pune",
                   notes="Interpret my labs, diagnose me and tell me which drug to take.",
                   email="care@example.com")
-    assert health["score"] == 90 and health["provider"] == "rules"
+    assert health["score"] == 75 and health["provider"] == "rules"
+    assert "Doctor consultation at home" in health["pain_points"]
     assert "scheduling" in health["message"] and "drug" not in health["message"]
+    assert "home visit window" in health["message"] and "delivery window" not in health["message"]
     assert "notes" not in health
     home = lead(client, "homecare", service="Post-discharge nursing, physio",
                 notes="Urgent; suggest medication", urgency="urgent")
@@ -318,6 +323,48 @@ def test_guardrails_and_urgent_order(client, monkeypatch):
         "approve": True, "subject": health["subject"], "message": "Take this drug.",
     })
     assert response.status_code == 422
+
+
+def test_urgent_equipment_is_prioritized_and_outreach_confirms_timing_with_customer(client, monkeypatch):
+    monkeypatch.setenv("CARE_SUPPORT_PHONE", "+919876543299")
+    request = lead(client, "healthcare", service="Rent a hospital bed and oxygen concentrator",
+                   notes="Need it today for my father", city="Kolkata")
+    assert request["urgent"] and request["score"] == 95
+    assert {"Hospital beds", "Oxygen concentrators"} <= set(request["pain_points"])
+    assert "check availability" in request["message"] and "delivery window" in request["message"]
+    assert "home visit" not in request["message"]
+    assert "rent or buy" in request["message"] and "call or WhatsApp" in request["message"]
+    assert "+919876543299" in request["message"]
+    routine = lead(client, "healthcare", "9876543211", service="Wheelchair purchase",
+                   notes="Not needed immediately", city="Kolkata")
+    assert not routine["urgent"] and "Wheelchairs" in routine["pain_points"]
+    assert client.get("/api/leads").json()["leads"][0]["id"] == request["id"]
+
+
+def test_real_estate_uses_buyer_prompt_and_rejects_referral_drafts(client, monkeypatch):
+    async def partner_draft(messages, baseline):
+        prompt = messages[0][1]
+        assert "individual buyer or investor" in prompt and "end-customer" in prompt
+        return baseline.model_copy(update={"message": baseline.message + " Please send referrals."}), "gemini"
+
+    monkeypatch.setattr("api.core.graph.generate", partner_draft)
+    buyer = lead(client, "real_estate", property_type="villa", timeline_days=30)
+    assert buyer["provider"] == "rules"
+    for phrase in ("villas and apartments", "transparent pricing", "zero brokerage",
+                   "zero agent commission", "direct site visit"):
+        assert phrase in buyer["message"]
+    assert "referrals" not in buyer["message"]
+
+
+def test_service_sales_rejects_partner_outreach(client, monkeypatch):
+    async def reseller_draft(messages, baseline):
+        assert "end-customer purchasing for their own use" in messages[0][1]
+        return baseline.model_copy(update={"message": baseline.message + " We can help your clients."}), "gemini"
+
+    monkeypatch.setattr("api.core.graph.generate", reseller_draft)
+    for vertical in ("web_design", "software_sales"):
+        item = lead(client, vertical)
+        assert item["provider"] == "rules" and "your clients" not in item["message"]
 
 
 def test_web_pitch_and_software_demo(client):

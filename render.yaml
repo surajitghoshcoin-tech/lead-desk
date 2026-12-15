@@ -19,6 +19,8 @@ services:
         sync: false
       - key: SENDER_NAME
         sync: false
+      - key: CARE_SUPPORT_PHONE
+        sync: false
       - key: SMTP_USER
         sync: false
       - key: SMTP_APP_PASSWORD

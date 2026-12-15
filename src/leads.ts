@@ -54,9 +54,9 @@ export interface Lead {
 export const samples: Record<Vertical, object> = {
   real_estate: { name: 'Aarav Rao', phone: '9876543210', city: 'Bengaluru',
     locality: 'Whitefield', budget: '₹95 lakh', property_type: '2 BHK', timeline_days: 60 },
-  healthcare: { name: 'Meera Shah', phone: '9876543211', city: 'Pune', service: 'Dermatology appointment' },
+  healthcare: { name: 'Meera Shah', phone: '9876543211', city: 'Pune', service: 'Doctor consultation at home' },
   homecare: { name: 'Diya Patel', phone: '9876543212', city: 'Ahmedabad',
-    service: 'Post-discharge nursing', urgency: 'urgent' },
+    service: 'Hospital bed rental and nursing at home', urgency: 'urgent' },
   web_design: { name: 'Samira Sen', email: 'samira@example.com', company: 'Studio North',
     website: 'https://example.com' },
   software_sales: { name: 'Kabir Das', email: 'kabir@example.com', company: 'Cedar Logistics',

@@ -70,18 +70,3 @@ class Draft(BaseModel):
     subject: str = Field(min_length=1, max_length=150, pattern=r"^[^\r\n]+$")
     message: str = Field(min_length=1, max_length=1800)
     pain_points: list[str] = Field(default_factory=list, max_length=6)
-
-
-HEALTH_MESSAGE = (
-    "Thanks for your appointment request. Our scheduling team has received it. "
-    "Please reply with your preferred dates and times so we can confirm availability."
-)
-HOME_MESSAGE = (
-    "Thanks for contacting our homecare team. Please share your preferred callback time "
-    "so our scheduling coordinator can discuss availability and next steps."
-)
-URGENT_MESSAGE = (
-    "Your homecare request has been flagged for priority follow-up. Please share a callback time. "
-    "If you need immediate emergency assistance, contact your local emergency services."
-)
-
