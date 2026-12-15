@@ -77,10 +77,21 @@ Use `Authorization: Bearer YOUR_TOKEN`. The webhook token can create leads, and 
 | POST | `/api/webhook/lead` | Submit one JSON lead |
 | POST | `/api/webhook/leads/batch` | Upload B2B CSV or JSON via multipart field `file`, or post JSON / `text/csv` directly |
 | GET | `/api/leads` | Get priority-ordered leads and email availability in the existing `smtp_enabled` field. Optional `vertical` and `status` filters |
+| POST | `/api/leads/discover` | Find and save Indian public business listings using the dashboard token |
 | PATCH | `/api/leads/{id}/status` | Set `new`, `qualified`, `contacted`, or `closed` using `{"status":"qualified"}` |
 | POST | `/api/leads/{id}/send-email` | Submit `{"approve":true,"subject":"…","message":"…"}` after reviewing the draft |
 
 `GET /api/health` runs `SELECT 1` and returns HTTP 503 if the database cannot answer. It reports email `provider` (`brevo`, `smtp`, or `null`), `configured`, and `ready`. The email check looks up the active Brevo sender or authenticates to Gmail SMTP without sending a message. Its result is cached for 60 seconds. Email outages leave the HTTP status healthy when the database is available, so lead intake can continue. Sender readiness does not establish inbox delivery or remaining quota.
+
+### Find free leads
+
+Open **Find free leads** and select **All India**, a listed city, or **Other city or state**. All India samples three commercial hubs per search. Each hub uses a roughly 4 km by 4 km bounding box. A state name searches a representative city, and custom cities outside the hub list use Photon to locate a center in India. Results depend on public business contact tags, so a search may add fewer leads than requested. Web design and software sales search listings without a website tag. Each Overpass endpoint has a two-second request deadline. The app tries Mail.ru first and overpass-api.de if the primary is unavailable. Qualifying and saving leads happens after the lookup. Contact deduplication uses the existing per-vertical rules. The dashboard links back to the original listing, and email still requires approval. [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) · [Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API) · [Photon](https://github.com/komoot/photon)
+
+Use the dashboard bearer token for `POST /api/leads/discover`. Configure `DASHBOARD_TOKEN` for local discovery as well. Example request body:
+
+```json
+{"vertical":"Web design","location":"All India","limit":15}
+```
 
 Batch intake accepts 1–10 rows and up to 256 KiB. JSON accepts a list or an object with a `leads` list. CSV example:
 

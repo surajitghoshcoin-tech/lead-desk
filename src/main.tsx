@@ -11,6 +11,17 @@ import './style.css'
 
 const serviceKeys = Object.keys(verticals) as Vertical[]
 const apiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
+const discoveryLocations = [
+  'All India', 'Mumbai', 'Delhi', 'Bengaluru', 'Hyderabad', 'Chennai', 'Kolkata',
+  'Pune', 'Ahmedabad', 'Jaipur', 'Lucknow', 'Surat', 'Kochi', 'Chandigarh', 'Indore', 'Bhubaneswar',
+]
+const modalTitles = {
+  simulator: 'Test lead simulator',
+  import: 'Import leads',
+  discover: 'Find free leads',
+  access: 'Dashboard access',
+}
+type ModalKind = keyof typeof modalTitles
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
@@ -100,6 +111,9 @@ function LeadDrawer({ lead, token, smtp, onClose, onUpdate }: {
     {lead.urgent && <p className="notice">Priority homecare follow-up</p>}
     <section className="detail-section">
       <h3>Contact details</h3>
+      {lead.source_url && <p><a className="underline" href={lead.source_url} target="_blank" rel="noreferrer">
+        View listing on OpenStreetMap
+      </a></p>}
       <p>{[lead.phone, lead.email].filter(Boolean).join(' · ')}</p>
       <p>{[lead.locality, lead.budget, lead.property_type,
         lead.timeline_days == null ? '' : lead.timeline_days + ' days'].filter(Boolean).join(' · ')}</p>
@@ -158,7 +172,8 @@ function App() {
   const [status, setStatus] = useState<Status | ''>('')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<number>()
-  const [modal, setModal] = useState<'simulator' | 'import' | 'access'>()
+  const [modal, setModal] = useState<ModalKind>()
+  const [location, setLocation] = useState('All India')
   const [notice, setNotice] = useState('')
   const [modalError, setModalError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -194,8 +209,35 @@ function App() {
     finally { setBusy(false) }
   }
 
-  function open(kind: 'simulator' | 'import' | 'access') {
+  async function findLeads(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    setBusy(true)
     setModalError('')
+    try {
+      const result = await api<{ added: number; duplicates: number }>('/leads/discover', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          location: location === 'custom' ? String(form.get('customLocation')).trim() : location,
+          vertical: form.get('vertical'),
+          limit: Number(form.get('limit')),
+        }),
+      })
+      const summary = result.added + ' leads added · ' + result.duplicates + ' duplicates skipped'
+      setModal(undefined)
+      try {
+        await refresh(token)
+        setNotice(summary)
+      } catch {
+        setNotice(summary + '. Refresh the page to update the queue.')
+      }
+    } catch (error) { setModalError(errorText(error)) }
+    finally { setBusy(false) }
+  }
+
+  function open(kind: ModalKind) {
+    setModalError('')
+    if (kind === 'discover') setLocation('All India')
     setModal(kind)
   }
 
@@ -246,6 +288,7 @@ function App() {
           <div><h1>Lead overview</h1><p>Review, qualify, and follow up on your leads.</p></div>
           <div className="actions">
             <button className="button" onClick={() => open('import')}><Upload size={17}/> Import leads</button>
+            <button className="button" onClick={() => open('discover')}><Search size={17}/> Find free leads</button>
             <button className="button primary" onClick={() => open('simulator')}><FlaskConical size={17}/> Test simulator</button>
           </div>
         </header>
@@ -319,8 +362,7 @@ function App() {
     {current && <LeadDrawer key={current.id} lead={current} token={token} smtp={smtp}
       onClose={() => setSelected(undefined)} onUpdate={updated =>
         setLeads(items => items.map(item => item.id === updated.id ? updated : item))}/>}
-    {modal && <Modal label={modal === 'simulator' ? 'Test lead simulator' :
-      modal === 'import' ? 'Import leads' : 'Dashboard access'} onClose={() => { if (!busy) setModal(undefined) }}>
+    {modal && <Modal label={modalTitles[modal]} onClose={() => { if (!busy) setModal(undefined) }}>
       {modal === 'simulator' && <>
         <h2>Test lead simulator</h2><p>Run a sample through any of the five services.</p>
         <div className="sample-list">{serviceKeys.map(key => {
@@ -337,6 +379,24 @@ function App() {
           <label>Choose a file<input type="file" name="file" accept=".csv,.json" required/></label>
           <p className="hint">Include a vertical, name, and either a phone number or email address.</p>
           <button className="button primary" disabled={busy}><Upload size={17}/> Upload leads</button>
+        </form>
+      </>}
+      {modal === 'discover' && <>
+        <h2>Find free leads</h2>
+        <p>Search public business listings from <a className="underline" href="https://www.openstreetmap.org/copyright"
+          target="_blank" rel="noreferrer">© OpenStreetMap contributors</a>.</p>
+        <form onSubmit={findLeads}>
+          <label>Location<select value={location} onChange={event => setLocation(event.target.value)}>
+            {discoveryLocations.map(item => <option key={item}>{item}</option>)}
+            <option value="custom">Other city or state</option>
+          </select></label>
+          {location === 'custom' && <label>Indian city or state<input name="customLocation"
+            minLength={2} maxLength={80} required/></label>}
+          <label>Vertical<select name="vertical" defaultValue={verticals[vertical || 'real_estate'].title}>
+            {serviceKeys.map(key => <option key={key}>{verticals[key].title}</option>)}
+          </select></label>
+          <label>Count<input type="number" name="limit" defaultValue={15} min={5} max={25} required/></label>
+          <button className="button primary" disabled={busy}><Search size={17}/> Find leads</button>
         </form>
       </>}
       {modal === 'access' && <>

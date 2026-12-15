@@ -10,7 +10,8 @@ from sqlalchemy.exc import OperationalError
 
 from api.core import llm
 from api.core.audit import audit_website
-from api.core.configs import Draft
+from api.core.configs import Draft, Vertical
+from api.core.discovery import HUBS, bounding_box, location_center, overpass_query
 from api.index import create_app
 
 
@@ -112,6 +113,84 @@ def lead(client, vertical, phone="9876543210", **details):
     })
     assert result.status_code == 200, result.text
     return result.json()
+
+
+def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch):
+    requests = []
+    monkeypatch.setattr("api.core.discovery.random.sample", lambda hubs, size: ["Delhi", "Pune", "Kolkata"])
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "POST"
+        expected_url = ("https://overpass-api.de/api/interpreter" if len(requests) == 2
+                        else "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
+        assert str(request.url) == expected_url
+        assert request.headers["User-Agent"] == "LeadDesk/1.0 (+https://lead-desk-alpha.vercel.app)"
+        assert request.headers["Accept"] == "*/*"
+        query = parse_qs(request.content.decode())["data"][0]
+        assert all(f"nwr({bounding_box(HUBS[city])})" in query for city in ("Delhi", "Pune", "Kolkata"))
+        assert "[timeout:2]" in query and "area" not in query and "around" not in query
+        assert '["contact:website"!~"."]' in query
+        if len(requests) == 1:
+            return httpx.Response(406)
+        return httpx.Response(200, json={"elements": [
+            {"type": "node", "id": 1, "tags": {"name": "Bazaar", "contact:phone": "+91 98765 43210"}},
+            {"type": "node", "id": 2, "tags": {"name": "Workshop", "addr:city": "Pune",
+                                              "phone": "not a phone", "email": "workshop@example.com"}},
+            {"type": "way", "id": 3, "tags": {"name": "Workshop", "email": "WORKSHOP@example.com"}},
+            {"type": "node", "id": 4, "tags": {"name": "Already Online", "email": "web@example.com",
+                                              "website": "https://example.com"}},
+        ]})
+
+    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
+    lead(client, "web_design")
+    monkeypatch.setenv("DASHBOARD_TOKEN", "operator")
+    monkeypatch.setenv("WEBHOOK_TOKEN", "ingest-only")
+    criteria = {"vertical": "Web design", "location": "All India", "limit": 25}
+    endpoint = "/api/leads/discover"
+    operator = {"Authorization": "Bearer operator"}
+    assert client.post(endpoint, json=criteria).status_code == 401
+    assert client.post(endpoint, json=criteria, headers={"Authorization": "Bearer ingest-only"}).status_code == 401
+    assert client.post(endpoint, json={**criteria, "limit": 26}, headers=operator).status_code == 422
+    assert not requests
+    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 1, "duplicates": 2}
+    items = client.get("/api/leads", headers=operator).json()["leads"]
+    workshop = next(item for item in items if item["name"] == "Workshop")
+    assert workshop["source_url"] == "https://www.openstreetmap.org/node/2"
+    assert workshop["city"] == "Pune"
+    assert workshop["phone"] is None and "OpenStreetMap" in workshop["message"]
+    assert workshop["email_state"] == "unsent"
+    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 0, "duplicates": 3}
+
+
+def test_discovery_custom_location_and_direct_owner_outreach(client):
+    city, center = asyncio.run(location_center("West Bengal"))
+    assert city == "Kolkata"
+    query = overpass_query([center], Vertical.REAL_ESTATE, 5)
+    assert f"nwr({bounding_box(center)})" in query and "estate_agent" in query and "out tags 20;" in query
+    item = lead(client, "real_estate")
+    assert "direct owner" in item["message"] and "zero brokerage" in item["message"]
+
+
+def test_discovery_geocodes_custom_indian_city(monkeypatch):
+    def handle(request):
+        assert request.method == "GET"
+        assert request.url.host == "photon.komoot.io"
+        assert request.url.params["countrycode"] == "IN"
+        assert request.url.params["q"] == "Nagpur"
+        return httpx.Response(200, json={"features": [{
+            "properties": {"name": "Nagpur", "countrycode": "IN"},
+            "geometry": {"type": "Point", "coordinates": [79.09, 21.15]},
+        }]})
+
+    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
+    city, center = asyncio.run(location_center("Nagpur"))
+    assert city == "Nagpur"
+    south, west, north, east = map(float, bounding_box(center).split(","))
+    assert south < 21.15 < north and west < 79.09 < east
+    assert 3.9 < (north - south) * 111.2 < 4.1
 
 
 def test_real_estate_normalization_and_dedup(client):

@@ -21,6 +21,7 @@ from starlette.datastructures import UploadFile
 
 from api.core.configs import LeadInput, OUTBOUND, PROTECTED, Status, Vertical
 from api.core.database import Lead, duplicate, sessions
+from api.core.discovery import DiscoveryInput, LocationNotFound, discover
 from api.core.graph import pipeline
 from api.core.outreach import email_provider, email_ready, probe_email, send_email, whatsapp_url
 
@@ -57,12 +58,14 @@ def find_existing(factory, payload):
         return serialize(existing) if existing else None
 
 
-def persist(factory, payload, outcome):
+def persist(factory, payload, outcome, source_url=None):
     draft = outcome["draft"]
     profile = payload.model_dump(exclude={"phone", "email", "vertical", "notes"})
     if payload.vertical in PROTECTED:
         # Restrict retention to scheduling fields and derived categories.
         profile = {"name": payload.name, "city": payload.city}
+    if source_url:
+        profile.update(company=payload.company, source_url=source_url)
     with factory() as db:
         lead = Lead(
             vertical=payload.vertical, phone=payload.phone, email=payload.email,
@@ -83,12 +86,12 @@ def persist(factory, payload, outcome):
         return {**serialize(lead), "deduplicated": False}
 
 
-async def ingest(factory, payload):
+async def ingest(factory, payload, source_url=None):
     existing = await run_in_threadpool(find_existing, factory, payload)
     if existing:
         return {**existing, "deduplicated": True}
-    result = await pipeline.ainvoke({"lead": payload})
-    return await run_in_threadpool(persist, factory, payload, result)
+    result = await pipeline.ainvoke({"lead": payload, "discovered": bool(source_url)})
+    return await run_in_threadpool(persist, factory, payload, result, source_url)
 
 
 class StatusPatch(BaseModel):
@@ -148,6 +151,37 @@ def create_app(database_url=None):
             "database": {"ready": database},
             "email": email,
         }, status_code=200 if database else 503)
+
+    @app.post("/api/leads/discover", dependencies=[Depends(authorize)])
+    async def discover_leads(payload: DiscoveryInput):
+        if not os.getenv("DASHBOARD_TOKEN"):
+            raise HTTPException(401, "Configure a dashboard token to discover leads.")
+        try:
+            candidates = await discover(payload)
+        except LocationNotFound as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            raise HTTPException(503, "OpenStreetMap search is temporarily unavailable. Try again later.") from exc
+
+        added, duplicates = 0, 0
+        seen_contacts = set()
+        pending = []
+        for lead, source in candidates:
+            contacts = {value for value in (lead.phone, lead.email) if value}
+            if seen_contacts & contacts:
+                duplicates += 1
+                continue
+            seen_contacts.update(contacts)
+            pending.append((lead, source))
+
+        while pending and added < payload.limit:
+            size = min(payload.limit - added, 4)
+            batch, pending = pending[:size], pending[size:]
+            results = await asyncio.gather(*(ingest(app.state.sessions, lead, source) for lead, source in batch))
+            already_saved = sum(result["deduplicated"] for result in results)
+            duplicates += already_saved
+            added += len(results) - already_saved
+        return {"added": added, "duplicates": duplicates}
 
     @app.post("/api/webhook/lead", dependencies=[Depends(authorize)])
     async def create_lead(payload: LeadInput):

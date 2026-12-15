@@ -1,0 +1,203 @@
+import asyncio
+import math
+import random
+from typing import Literal
+
+import httpx
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, TypeAdapter
+
+from .configs import LeadInput, Vertical
+
+
+OVERPASS_URLS = (
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+)
+REQUEST_HEADERS = {
+    "User-Agent": "LeadDesk/1.0 (+https://lead-desk-alpha.vercel.app)",
+    "Accept": "*/*",
+}
+REQUEST_TIMEOUT = 2
+LABELS = {
+    "Real estate": Vertical.REAL_ESTATE,
+    "Healthcare": Vertical.HEALTHCARE,
+    "Homecare": Vertical.HOMECARE,
+    "Web design": Vertical.WEB_DESIGN,
+    "Software sales": Vertical.SOFTWARE_SALES,
+}
+HUBS = {
+    "Mumbai": (19.067, 72.870),       # Bandra Kurla Complex
+    "Delhi": (28.632, 77.219),        # Connaught Place
+    "Bengaluru": (12.974, 77.608),    # MG Road
+    "Hyderabad": (17.448, 78.381),    # HITEC City
+    "Chennai": (13.043, 80.234),      # T. Nagar
+    "Kolkata": (22.553, 88.353),      # Park Street
+    "Pune": (18.533, 73.850),         # Shivajinagar
+    "Ahmedabad": (23.031, 72.560),    # Navrangpura
+    "Jaipur": (26.915, 75.801),       # MI Road
+    "Lucknow": (26.849, 80.947),      # Hazratganj
+    "Surat": (21.183, 72.806),        # Adajan and Ring Road
+    "Kochi": (9.980, 76.284),         # Ernakulam
+    "Chandigarh": (30.741, 76.786),   # Sector 17
+    "Indore": (22.753, 75.894),       # Vijay Nagar
+    "Bhubaneswar": (20.273, 85.839),  # Janpath
+}
+LOCATION_ALIASES = {
+    "bangalore": "Bengaluru", "new delhi": "Delhi", "cochin": "Kochi", "calcutta": "Kolkata",
+    "bombay": "Mumbai", "andhra pradesh": "Vijayawada", "arunachal pradesh": "Itanagar",
+    "assam": "Guwahati", "bihar": "Patna", "chhattisgarh": "Raipur", "goa": "Panaji",
+    "gujarat": "Ahmedabad", "haryana": "Gurugram", "himachal pradesh": "Shimla",
+    "jharkhand": "Ranchi", "karnataka": "Bengaluru", "kerala": "Kochi",
+    "madhya pradesh": "Indore", "maharashtra": "Mumbai", "manipur": "Imphal",
+    "meghalaya": "Shillong", "mizoram": "Aizawl", "nagaland": "Dimapur", "odisha": "Bhubaneswar",
+    "punjab": "Ludhiana", "rajasthan": "Jaipur", "sikkim": "Gangtok", "tamil nadu": "Chennai",
+    "telangana": "Hyderabad", "tripura": "Agartala", "uttar pradesh": "Lucknow",
+    "uttarakhand": "Dehradun", "west bengal": "Kolkata", "jammu and kashmir": "Srinagar",
+    "ladakh": "Leh", "lakshadweep": "Kavaratti", "puducherry": "Puducherry",
+    "andaman and nicobar islands": "Sri Vijaya Puram", "dadra and nagar haveli and daman and diu": "Daman",
+}
+GENERAL_BUSINESSES = {
+    "shop": ".+",
+    "office": "^(advertising_agency|company|construction_company|estate_agent|travel_agent)$",
+    "craft": "^(builder|carpenter|electrician|plumber)$",
+}
+SELECTORS = {
+    Vertical.REAL_ESTATE: {
+        "office": "^(estate_agent|property_developer|property_management|real_estate|real_estate_investment|construction_company)$",
+        "craft": "^builder$",
+    },
+    Vertical.HEALTHCARE: {
+        "amenity": "^(clinic|hospital|doctors|dentist)$",
+        "healthcare": "^(clinic|hospital|doctor|dentist|laboratory)$",
+    },
+    Vertical.HOMECARE: {
+        "amenity": "^nursing_home$",
+        "social_facility": "^(nursing_home|assisted_living|group_home)$",
+        "social_facility:for": "(^|;)(senior|elderly)(;|$)",
+        "healthcare": "^(nursing_home|home_care)$",
+    },
+    Vertical.WEB_DESIGN: GENERAL_BUSINESSES,
+    Vertical.SOFTWARE_SALES: GENERAL_BUSINESSES,
+}
+SITE_TAGS = ("website", "contact:website", "url", "contact:url")
+EMAIL = TypeAdapter(EmailStr)
+
+
+class DiscoveryInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    vertical: Literal["Real estate", "Healthcare", "Homecare", "Web design", "Software sales"]
+    location: str = Field(min_length=2, max_length=80)
+    limit: int = Field(default=15, ge=5, le=25, strict=True)
+
+
+class LocationNotFound(ValueError):
+    pass
+
+
+async def location_center(location):
+    name = LOCATION_ALIASES.get(location.casefold(), location)
+    for hub, center in HUBS.items():
+        if hub.casefold() == name.casefold():
+            return hub, center
+
+    async with httpx.AsyncClient(headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT) as client:
+        async with asyncio.timeout(REQUEST_TIMEOUT):
+            response = await client.get("https://photon.komoot.io/api/", params={
+                "q": name, "countrycode": "IN", "limit": 5, "layer": ["city", "locality", "district"],
+            })
+            response.raise_for_status()
+            result = response.json()
+    if not isinstance(result, dict) or not isinstance(result.get("features"), list):
+        raise ValueError("Photon did not return a valid feature collection.")
+    for feature in result["features"]:
+        properties = feature.get("properties", {})
+        geometry = feature.get("geometry", {})
+        coordinates = geometry.get("coordinates", [])
+        if properties.get("countrycode") != "IN" or geometry.get("type") != "Point" or len(coordinates) != 2:
+            continue
+        longitude, latitude = coordinates
+        if 6 <= latitude <= 38 and 68 <= longitude <= 98:
+            return properties.get("name") or name, (latitude, longitude)
+    raise LocationNotFound("Choose a listed hub or enter a more specific Indian city.")
+
+
+def bounding_box(center):
+    latitude, longitude = center
+    latitude_delta = 2 / 111.2
+    longitude_delta = latitude_delta / math.cos(math.radians(latitude))
+    return ",".join(f"{value:.5f}" for value in (
+        latitude - latitude_delta, longitude - longitude_delta,
+        latitude + latitude_delta, longitude + longitude_delta,
+    ))
+
+
+def overpass_query(centers, vertical, limit):
+    no_website = ""
+    if vertical in {Vertical.WEB_DESIGN, Vertical.SOFTWARE_SALES}:
+        no_website = "".join(f'["{tag}"!~"."]' for tag in SITE_TAGS)
+    businesses = "\n".join(
+        f'  nwr({bounding_box(center)})["name"]["{key}"~"{pattern}"]'
+        f'[~"^(email|contact:email|phone|contact:phone)$"~"."]{no_website};'
+        for center in centers
+        for key, pattern in SELECTORS[vertical].items()
+    )
+    return f'[out:json][timeout:2];\n(\n{businesses}\n);\nout tags {limit * 4};'
+
+
+def public_contact(tags, keys, normalize):
+    for key in keys:
+        for value in tags.get(key, "").split(";"):
+            if not value.strip():
+                continue
+            try:
+                return normalize(value.strip())
+            except ValueError:
+                continue
+    return None
+
+
+async def fetch_elements(query):
+    async with httpx.AsyncClient(headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT) as client:
+        for url in OVERPASS_URLS:
+            try:
+                async with asyncio.timeout(REQUEST_TIMEOUT):
+                    response = await client.post(url, data={"data": query})
+                    response.raise_for_status()
+                    result = response.json()
+                if isinstance(result, dict) and not result.get("remark") and isinstance(result.get("elements"), list):
+                    return result["elements"]
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500 and exc.response.status_code not in {403, 404, 406, 408, 429}:
+                    raise
+            except (httpx.RequestError, TimeoutError, ValueError):
+                continue
+    raise ValueError("Overpass did not return a complete result.")
+
+
+async def discover(payload):
+    vertical = LABELS[payload.vertical]
+    nationwide = payload.location.casefold() == "all india"
+    if nationwide:
+        city = ""
+        centers = [HUBS[hub] for hub in random.sample(tuple(HUBS), 3)]
+    else:
+        city, center = await location_center(payload.location)
+        centers = [center]
+    elements = await fetch_elements(overpass_query(centers, vertical, payload.limit))
+
+    candidates = []
+    for element in elements:
+        tags = element.get("tags", {})
+        name = tags.get("name", "").strip()[:120]
+        if not name or element.get("type") not in {"node", "way", "relation"} or type(element.get("id")) is not int:
+            continue
+        if vertical in {Vertical.WEB_DESIGN, Vertical.SOFTWARE_SALES} and any(tags.get(tag) for tag in SITE_TAGS):
+            continue
+        phone = public_contact(tags, ("contact:phone", "phone"), LeadInput.normalize_phone)
+        email = public_contact(tags, ("contact:email", "email"), EMAIL.validate_python)
+        if phone or email:
+            listing_city = tags.get("addr:city") or city
+            lead = LeadInput(vertical=vertical, name=name, company=name, city=listing_city[:80], phone=phone, email=email,
+                             notes="Public business listing on OpenStreetMap. Interest and needs are unconfirmed.")
+            candidates.append((lead, f"https://www.openstreetmap.org/{element['type']}/{element['id']}"))
+    return candidates

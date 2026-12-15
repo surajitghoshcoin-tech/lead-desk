@@ -7,6 +7,16 @@ from urllib.parse import quote
 import httpx
 from starlette.concurrency import run_in_threadpool
 
+REAL_ESTATE_PROMPT = (
+    "Write in first person as the direct property owner offering a zero-brokerage sale. "
+    "Include the phrases 'direct owner' and 'zero brokerage', and invite a site visit. "
+    "Do not invent listings, prices, or prior contact."
+)
+REAL_ESTATE_MESSAGE = (
+    "Hi, I’m the direct owner offering a property sale with zero brokerage. "
+    "Would you be open to a site visit? Please share a convenient date and time."
+)
+
 
 def whatsapp_url(phone, message):
     return f"https://wa.me/{phone[1:]}?text={quote(message, safe='')}" if phone else None

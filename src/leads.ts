@@ -25,6 +25,7 @@ export interface Lead {
   vertical: Vertical
   name: string
   company?: string
+  source_url?: string
   city?: string
   locality?: string
   budget?: string
