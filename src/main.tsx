@@ -7,18 +7,15 @@ import {
 } from 'lucide-react'
 import { samples, statuses, verticals } from './leads'
 import type { Lead, Status, Vertical } from './leads'
+import { CaptureShare, PublicCapture } from './capture'
 import './style.css'
 
 const serviceKeys = Object.keys(verticals) as Vertical[]
 const apiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
-const discoveryLocations = [
-  'All India', 'Mumbai', 'Delhi', 'Bengaluru', 'Hyderabad', 'Chennai', 'Kolkata',
-  'Pune', 'Ahmedabad', 'Jaipur', 'Lucknow', 'Surat', 'Kochi', 'Chandigarh', 'Indore', 'Bhubaneswar',
-]
 const modalTitles = {
   simulator: 'Test lead simulator',
   import: 'Import leads',
-  discover: 'Find free leads',
+  capture: 'Capture Free Buyer Leads',
   access: 'Dashboard access',
 }
 type ModalKind = keyof typeof modalTitles
@@ -32,10 +29,10 @@ async function api<T>(path: string, token: string, init?: RequestInit): Promise<
   if (token) headers.set('Authorization', 'Bearer ' + token)
   if (typeof init?.body === 'string') headers.set('Content-Type', 'application/json')
   const response = await fetch(apiBase + '/api' + path, { ...init, headers })
-  const data = await response.json()
+  const data = await response.json().catch(() => null)
   if (!response.ok) {
-    if (typeof data.detail === 'string') throw new Error(data.detail)
-    const list = data.detail?.invalid_rows
+    if (typeof data?.detail === 'string') throw new Error(data.detail)
+    const list = data?.detail?.invalid_rows
     if (list) throw new Error(list.map((row: {row: number; error: string}) =>
       'Row ' + row.row + ' · ' + row.error).join(' | '))
     throw new Error('The request could not be completed. Check the submitted fields.')
@@ -111,14 +108,10 @@ function LeadDrawer({ lead, token, smtp, onClose, onUpdate }: {
     {lead.urgent && <p className="notice">Priority home care or equipment follow-up</p>}
     <section className="detail-section">
       <h3>Contact details</h3>
-      {lead.source_url && <p><a className="underline" href={lead.source_url} target="_blank" rel="noreferrer">
-        View listing on OpenStreetMap
-      </a></p>}
-      <p>{[lead.phone, lead.email].filter(Boolean).join(' · ') || 'No public phone or email listed.'}</p>
-      {(lead.address || lead.city) && <p>{lead.address || lead.city}</p>}
-      {lead.website_listed !== undefined && <p className="break-all">
-        {lead.website_listed ? 'Website listed · ' + lead.website : 'No website listed on OpenStreetMap.'}
-      </p>}
+      <p>{[lead.phone, lead.email].filter(Boolean).join(' · ')}</p>
+      {lead.city && <p>{lead.city}</p>}
+      {lead.service && <p>{lead.service}</p>}
+      {lead.notes && <p>{lead.notes}</p>}
       <p>{[lead.locality, lead.budget, lead.property_type,
         lead.timeline_days == null ? '' : lead.timeline_days + ' days'].filter(Boolean).join(' · ')}</p>
     </section>
@@ -177,7 +170,6 @@ function App() {
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<number>()
   const [modal, setModal] = useState<ModalKind>()
-  const [location, setLocation] = useState('All India')
   const [notice, setNotice] = useState('')
   const [modalError, setModalError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -213,35 +205,8 @@ function App() {
     finally { setBusy(false) }
   }
 
-  async function findLeads(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    setBusy(true)
-    setModalError('')
-    try {
-      const result = await api<{ added: number; duplicates: number }>('/leads/discover', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          location: location === 'custom' ? String(form.get('customLocation')).trim() : location,
-          vertical: form.get('vertical'),
-          limit: Number(form.get('limit')),
-        }),
-      })
-      const summary = result.added + ' leads added · ' + result.duplicates + ' duplicates skipped'
-      setModal(undefined)
-      try {
-        await refresh(token)
-        setNotice(summary)
-      } catch {
-        setNotice(summary + '. Refresh the page to update the queue.')
-      }
-    } catch (error) { setModalError(errorText(error)) }
-    finally { setBusy(false) }
-  }
-
   function open(kind: ModalKind) {
     setModalError('')
-    if (kind === 'discover') setLocation('All India')
     setModal(kind)
   }
 
@@ -292,7 +257,7 @@ function App() {
           <div><h1>Lead overview</h1><p>Review, qualify, and follow up on your leads.</p></div>
           <div className="actions">
             <button className="button" onClick={() => open('import')}><Upload size={17}/> Import leads</button>
-            <button className="button" onClick={() => open('discover')}><Search size={17}/> Find free leads</button>
+            <button className="button" onClick={() => open('capture')}><Copy size={17}/> Find free leads</button>
             <button className="button primary" onClick={() => open('simulator')}><FlaskConical size={17}/> Test simulator</button>
           </div>
         </header>
@@ -354,7 +319,7 @@ function App() {
             {!filtered.length && <div className="empty">
               <span className="service-icon violet"><Users size={22}/></span>
               <h3>{loading ? 'Loading leads…' : leads.length ? 'No matching leads' : 'No leads yet'}</h3>
-              {!loading && !leads.length && <p>Add a sample lead or import a B2B list to get started.</p>}
+              {!loading && !leads.length && <p>Share the inquiry link or add a sample lead to get started.</p>}
               {!loading && !leads.length && <button className="button" onClick={() => open('simulator')}>
                 <FlaskConical size={16}/> Open simulator
               </button>}
@@ -385,24 +350,7 @@ function App() {
           <button className="button primary" disabled={busy}><Upload size={17}/> Upload leads</button>
         </form>
       </>}
-      {modal === 'discover' && <>
-        <h2>Find free leads</h2>
-        <p>Search public business listings from <a className="underline" href="https://www.openstreetmap.org/copyright"
-          target="_blank" rel="noreferrer">© OpenStreetMap contributors</a>.</p>
-        <form onSubmit={findLeads}>
-          <label>Location<select value={location} onChange={event => setLocation(event.target.value)}>
-            {discoveryLocations.map(item => <option key={item}>{item}</option>)}
-            <option value="custom">Other city or state</option>
-          </select></label>
-          {location === 'custom' && <label>Indian city or state<input name="customLocation"
-            minLength={2} maxLength={80} required/></label>}
-          <label>Vertical<select name="vertical" defaultValue={verticals[vertical || 'real_estate'].title}>
-            {serviceKeys.map(key => <option key={key}>{verticals[key].title}</option>)}
-          </select></label>
-          <label>Count<input type="number" name="limit" defaultValue={15} min={5} max={25} required/></label>
-          <button className="button primary" disabled={busy}><Search size={17}/> Find leads</button>
-        </form>
-      </>}
+      {modal === 'capture' && <CaptureShare/>}
       {modal === 'access' && <>
         <h2>Dashboard access</h2><p>Enter the dashboard token configured for this deployment.</p>
         <form onSubmit={saveToken}><label>Access token<input name="token" type="password" defaultValue={token}/></label>
@@ -415,5 +363,8 @@ function App() {
   </div>
 }
 
-createRoot(document.getElementById('root')!).render(<App/>)
+const isPublicCapture = new URLSearchParams(window.location.search).get('capture') === '1'
+createRoot(document.getElementById('root')!).render(isPublicCapture
+  ? <PublicCapture submit={body => api('/leads/public-intake', '', { method: 'POST', body })}/>
+  : <App/>)
 

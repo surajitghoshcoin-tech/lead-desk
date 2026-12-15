@@ -10,8 +10,8 @@ from sqlalchemy.exc import OperationalError
 
 from api.core import llm
 from api.core.audit import audit_website
-from api.core.configs import Draft, Vertical
-from api.core.discovery import HUBS, DiscoveryInput, bounding_box, discover, location_center, overpass_query
+from api.core.configs import Draft
+from api.core.database import Lead
 from api.index import create_app
 
 
@@ -115,166 +115,71 @@ def lead(client, vertical, phone="9876543210", **details):
     return result.json()
 
 
-def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch):
-    requests = []
-    monkeypatch.setattr("api.core.discovery.random.sample", lambda hubs, size: ["Delhi", "Pune", "Kolkata"])
-
-    def handle(request):
-        requests.append(request)
-        assert request.method == "GET"
-        expected_url = ("https://overpass-api.de/api/interpreter" if len(requests) == 2
-                        else "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
-        assert str(request.url.copy_with(query=None)) == expected_url
-        assert request.headers["User-Agent"] == "LeadDesk/1.0 (+https://lead-desk-alpha.vercel.app)"
-        assert request.headers["Accept"] == "*/*"
-        assert request.extensions["timeout"]["read"] == 5
-        query = request.url.params["data"]
-        assert all(f"nwr({bounding_box(HUBS[city])})" in query for city in ("Delhi", "Pune", "Kolkata"))
-        assert "[timeout:4]" in query and "area" not in query and "around" not in query
-        assert 'nwr.matches[~"^(email|contact:email|phone|contact:phone)$"~"."]' in query
-        assert "consultancy" in query and ".matches out center" in query
-        if len(requests) == 1:
-            return httpx.Response(406)
-        return httpx.Response(200, json={"elements": [
-            {"type": "node", "id": 1, "tags": {"name": "Bazaar", "contact:phone": "+91 98765 43210"}},
-            {"type": "node", "id": 2, "tags": {"name": "Workshop", "addr:city": "Pune",
-                                              "phone": "not a phone", "email": "workshop@example.com"}},
-            {"type": "way", "id": 3, "tags": {"name": "Workshop", "email": "WORKSHOP@example.com"}},
-            {"type": "node", "id": 4, "tags": {"name": "Already Online", "email": "web@example.com",
-                                              "website": "https://example.com"}},
-            {"type": "node", "id": 5, "lat": 22.553, "lon": 88.353,
-             "tags": {"name": "Local Traders", "addr:street": "Park Street", "addr:housenumber": "42"}},
-        ]})
-
-    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
-                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
-    lead(client, "web_design")
-    monkeypatch.setenv("DASHBOARD_TOKEN", "operator")
-    monkeypatch.setenv("WEBHOOK_TOKEN", "ingest-only")
-    criteria = {"vertical": "Web design", "location": "All India", "limit": 25}
-    endpoint = "/api/leads/discover"
-    operator = {"Authorization": "Bearer operator"}
-    assert client.post(endpoint, json=criteria).status_code == 401
-    assert client.post(endpoint, json=criteria, headers={"Authorization": "Bearer ingest-only"}).status_code == 401
-    assert client.post(endpoint, json={**criteria, "limit": 26}, headers=operator).status_code == 422
-    assert not requests
-    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 3, "duplicates": 2}
-    items = client.get("/api/leads", headers=operator).json()["leads"]
-    workshop = next(item for item in items if item["name"] == "Workshop")
-    assert workshop["source_url"] == "https://www.openstreetmap.org/node/2"
-    assert workshop["city"] == "Pune"
-    assert workshop["phone"] is None and "OpenStreetMap" in workshop["message"]
-    assert workshop["email_state"] == "unsent"
-    online = next(item for item in items if item["name"] == "Already Online")
-    assert online["website_listed"] is True and online["website"] == "https://example.com"
-    assert "A website is listed" in online["audit"]["findings"][0]
-    assert items[-1]["name"] == "Local Traders"
-    assert items[-1]["address"] == "42 Park Street, Kolkata"
-    assert items[-1]["phone"] is items[-1]["email"] is None
-    assert items[-1]["website_listed"] is False
-    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 0, "duplicates": 5}
-
-
-@pytest.mark.parametrize("empty", [False, True])
-def test_discovery_falls_back_to_published_nominatim_contacts(client, monkeypatch, empty):
-    monkeypatch.setenv("DASHBOARD_TOKEN", "operator")
-    monkeypatch.delenv("NOMINATIM_SEARCH_URL", raising=False)
-    monkeypatch.setattr("api.core.discovery.random.choice", lambda choices: choices[0])
-    calls = []
-
-    def handle(request):
-        calls.append(request.url.host)
-        assert request.method == "GET"
-        if request.url.host != "nominatim.openstreetmap.org":
-            if empty:
-                return httpx.Response(200, json={"elements": []})
-            return httpx.Response(406 if len(calls) == 1 else 504)
-        assert request.url.params["q"] == "clinic in Kolkata, India"
-        assert request.url.params["format"] == "jsonv2"
-        assert request.url.params["extratags"] == request.url.params["addressdetails"] == "1"
-        clinic = {"osm_type": "node", "category": "amenity", "type": "clinic",
-                  "address": {"country_code": "in", "city": "Kolkata"}}
-        return httpx.Response(200, json=[
-            {**clinic, "osm_id": 10, "name": "Published Clinic",
-             "extratags": {"contact:email": "clinic@example.com", "website": "https://example.com"}},
-            {**clinic, "osm_id": 11, "name": "Unlisted Clinic", "extratags": {},
-             "display_name": "Unlisted Clinic, Lake Road, Kolkata, West Bengal, India"},
-        ])
-
-    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
-                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
-    headers = {"Authorization": "Bearer operator"}
-    criteria = {"vertical": "Healthcare", "location": "Kolkata", "limit": 5}
-    response = client.post("/api/leads/discover", json=criteria, headers=headers)
-    assert response.json() == {"added": 2, "duplicates": 0}
-    assert calls == ["maps.mail.ru", "overpass-api.de", "nominatim.openstreetmap.org"]
-    items = client.get("/api/leads", headers=headers).json()["leads"]
-    assert len(items) == 2 and items[0]["email"] == "clinic@example.com"
-    assert items[0]["source_url"] == "https://www.openstreetmap.org/node/10"
-    assert "you or a family member" in items[0]["message"]
-    assert "partnership" not in items[0]["message"]
-    assert not items[0]["urgent"]
-    assert items[1]["phone"] is items[1]["email"] is None
-    assert "Lake Road" in items[1]["address"]
-    assert client.post("/api/leads/discover", json=criteria, headers=headers).status_code == 503
-    assert calls.count("nominatim.openstreetmap.org") == 1
-
-
-def test_discovery_custom_location_and_direct_owner_outreach(client):
-    city, center = asyncio.run(location_center("West Bengal"))
-    assert city == "Kolkata"
-    query = overpass_query([center], Vertical.REAL_ESTATE, 5)
-    assert f"nwr({bounding_box(center)})" in query and "estate_agent" in query and "out center 10;" in query
-    assert client.post("/api/webhook/lead", json={"name": "No contact", "vertical": "real_estate"}).status_code == 422
-    item = lead(client, "real_estate")
-    assert "direct owner" in item["message"] and "zero brokerage" in item["message"]
-
-
-@pytest.mark.parametrize(("vertical", "term"), [
-    ("Real estate", "developers"),
-    ("Healthcare", "diagnostic"),
-    ("Homecare", "physiotherap"),
-    ("Web design", "traders"),
-    ("Software sales", "enterprise"),
+@pytest.mark.parametrize("invalid", [
+    {"name": " "},
+    {"phone": None},
+    {"phone": "+999123456789"},
+    {"name": "Example Real-Estate Agency"},
+    {"name": "Sunrise Nursing Home"},
+    {"notes": "Contact me about our property developers."},
+    {"notes": "We are a pharmacy and marketing consultancy."},
 ])
-def test_discovery_keeps_address_only_when_fallback_is_unavailable(client, monkeypatch, vertical, term):
-    monkeypatch.delenv("NOMINATIM_SEARCH_URL", raising=False)
-
-    def handle(request):
-        if request.url.host == "nominatim.openstreetmap.org":
-            return httpx.Response(503)
-        assert term in request.url.params["data"]
-        return httpx.Response(200, json={"elements": [{
-            "type": "way", "id": 12, "tags": {"name": "Local Business", "addr:full": "8 Lake Road, Kolkata"},
-        }]})
-
-    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
-                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
-    payload = DiscoveryInput(vertical=vertical, location="Kolkata", limit=5)
-    (business, source), = asyncio.run(discover(payload, client.app.state.sessions))
-    assert business.address == "8 Lake Road, Kolkata" and business.city == "Kolkata"
-    assert business.phone is business.email is None
-    assert source == "https://www.openstreetmap.org/way/12"
+def test_seller_validation_rejects_invalid_webhook_and_bulk_rows(client, invalid):
+    item = {"vertical": "software_sales", "name": "Mira Rao", "phone": "9876543210", **invalid}
+    assert client.post("/api/webhook/lead", json=item).status_code == 422
+    response = client.post("/api/webhook/leads/batch", json=[item])
+    assert response.status_code == 422 and response.json()["detail"]["invalid_rows"]
+    assert client.get("/api/leads").json()["leads"] == []
 
 
-def test_discovery_geocodes_custom_indian_city(monkeypatch):
-    def handle(request):
-        assert request.method == "GET"
-        assert request.url.host == "photon.komoot.io"
-        assert request.url.params["countrycode"] == "IN"
-        assert request.url.params["q"] == "Nagpur"
-        return httpx.Response(200, json={"features": [{
-            "properties": {"name": "Nagpur", "countrycode": "IN"},
-            "geometry": {"type": "Point", "coordinates": [79.09, 21.15]},
-        }]})
+@pytest.mark.parametrize(("service", "vertical"), [
+    ("Buy Villa / Apartment (Direct from Owner)", "real_estate"),
+    ("Nurse / Attendant at Home", "homecare"),
+    ("Medical Equipment (Rent / Purchase)", "homecare"),
+    ("Doctor Consultation at Home", "healthcare"),
+    ("Web Design", "web_design"),
+    ("Software Sales", "software_sales"),
+])
+def test_public_intake_without_token(client, monkeypatch, service, vertical):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("DASHBOARD_TOKEN", "operator")
+    item = {"name": "Mira Rao", "phone": "9876543210", "email": "",
+            "service": service, "city": "Kolkata", "notes": "Please share availability."}
+    for _ in range(2):
+        response = client.post("/api/leads/public-intake", json=item)
+        assert response.status_code == 201 and response.json() == {"status": "received"}
+    assert client.get("/api/leads").status_code == 401
+    leads = client.get("/api/leads", headers={"Authorization": "Bearer operator"}).json()["leads"]
+    assert len(leads) == 1
+    assert leads[0]["vertical"] == vertical and leads[0]["source"] == "public_intake"
+    assert leads[0]["phone"] == "+919876543210"
 
-    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
-                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
-    city, center = asyncio.run(location_center("Nagpur"))
-    assert city == "Nagpur"
-    south, west, north, east = map(float, bounding_box(center).split(","))
-    assert south < 21.15 < north and west < 79.09 < east
-    assert 3.9 < (north - south) * 111.2 < 4.1
+
+def test_public_intake_rejects_competitors_and_requires_phone(client):
+    item = {"name": "Mira Rao", "email": "mira@example.com", "service": "Medical Equipment (Rent / Purchase)",
+            "city": "Kolkata", "notes": "I need a hospital bed today."}
+    endpoint = "/api/leads/public-intake"
+    assert client.post(endpoint, json=item).status_code == 422
+    assert client.post(endpoint, json={**item, "name": "Mira Hospital", "phone": "9876543210"}).status_code == 422
+    assert client.post(endpoint, json={**item, "phone": "9876543210"}).status_code == 201
+    assert client.get("/api/leads").json()["leads"][0]["score"] == 95
+    assert client.post("/api/leads/discover", json={}).status_code == 404
+
+
+def test_legacy_map_and_invalid_records_are_hidden(client):
+    with client.app.state.sessions.begin() as db:
+        db.add_all([
+            Lead(vertical="real_estate", phone="+919876543210", score=35, urgent=False, hot=False,
+                 data={"name": "Old listing", "source_url": "https://example.com/old-listing"}),
+            Lead(vertical="homecare", score=35, urgent=False, hot=False, data={"name": "No contact"}),
+            Lead(vertical="homecare", email="agency@example.com", score=35, urgent=False, hot=False,
+                 data={"name": "Sample Care Agency"}),
+        ])
+    assert client.get("/api/leads").json()["leads"] == []
+    assert client.patch("/api/leads/1/status", json={"status": "qualified"}).status_code == 404
+    item = lead(client, "real_estate", property_type="villa")
+    assert item["id"] == 1 and not item["deduplicated"]
+    assert client.get("/api/leads").json()["leads"][0]["name"] == "Sample Lead"
 
 
 def test_real_estate_normalization_and_dedup(client):
@@ -304,7 +209,7 @@ def test_guardrails_and_urgent_order(client, monkeypatch):
                   email="care@example.com")
     assert health["score"] == 75 and health["provider"] == "rules"
     assert "Doctor consultation at home" in health["pain_points"]
-    assert "scheduling" in health["message"] and "drug" not in health["message"]
+    assert "check availability" in health["message"] and "drug" not in health["message"]
     assert "home visit window" in health["message"] and "delivery window" not in health["message"]
     assert "notes" not in health
     home = lead(client, "homecare", service="Post-discharge nursing, physio",
@@ -345,12 +250,14 @@ def test_real_estate_uses_buyer_prompt_and_rejects_referral_drafts(client, monke
     async def partner_draft(messages, baseline):
         prompt = messages[0][1]
         assert "individual buyer or investor" in prompt and "end-customer" in prompt
+        assert "You represent the property owner and service provider." in prompt
+        assert "Never write as a buyer or ask to purchase their property/service." in prompt
         return baseline.model_copy(update={"message": baseline.message + " Please send referrals."}), "gemini"
 
     monkeypatch.setattr("api.core.graph.generate", partner_draft)
     buyer = lead(client, "real_estate", property_type="villa", timeline_days=30)
     assert buyer["provider"] == "rules"
-    for phrase in ("villas and apartments", "transparent pricing", "zero brokerage",
+    for phrase in ("villas and apartments", "transparent project pricing", "zero brokerage",
                    "zero agent commission", "direct site visit"):
         assert phrase in buyer["message"]
     assert "referrals" not in buyer["message"]

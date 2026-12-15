@@ -1,5 +1,7 @@
 from enum import StrEnum
+import re
 from typing import Literal
+from unicodedata import normalize
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 import phonenumbers
 
@@ -15,6 +17,20 @@ class Vertical(StrEnum):
 OUTBOUND = {Vertical.WEB_DESIGN, Vertical.SOFTWARE_SALES}
 PROTECTED = {Vertical.HEALTHCARE, Vertical.HOMECARE}
 Status = Literal["new", "qualified", "contacted", "closed"]
+
+COMPETITOR_TERMS = re.compile(
+    r"\b(?:real estate|realtors?|brokers?|brokerages?|builders?|developers?|properties|"
+    r"nursing homes?|hospitals?|clinics?|health care|healthcare|pharmac(?:y|ies)|agenc(?:y|ies)|"
+    r"consultanc(?:y|ies))\b"
+)
+
+
+def competitor_details(name, notes):
+    name = re.sub(r"[^\w]+|_", " ", normalize("NFKC", name).casefold())
+    notes = re.sub(r"[^\w]+|_", " ", normalize("NFKC", notes).casefold())
+    # These phrases describe requested products or purchase terms.
+    notes = re.sub(r"\b(?:hospital beds?|zero brokerage|no brokerage)\b", "", notes)
+    return bool(COMPETITOR_TERMS.search(name) or COMPETITOR_TERMS.search(notes))
 
 
 class LeadDetails(BaseModel):
@@ -41,7 +57,7 @@ class LeadDetails(BaseModel):
             return None
         try:
             number = phonenumbers.parse(value, "IN")
-            if not phonenumbers.is_possible_number(number) or number.extension:
+            if not phonenumbers.is_valid_number(number) or number.extension:
                 raise ValueError("Enter a valid phone number with country code.")
             return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
         except phonenumbers.NumberParseException as exc:
@@ -55,14 +71,14 @@ class LeadDetails(BaseModel):
 
 class LeadInput(LeadDetails):
     @model_validator(mode="after")
-    def require_contact(self):
+    def validate_customer_inquiry(self):
+        if not any(character.isalpha() for character in self.name):
+            raise ValueError("Enter a name containing letters.")
         if not (self.phone or self.email):
             raise ValueError("A phone number or email address is required.")
+        if competitor_details(self.name, self.notes):
+            raise ValueError("This intake is for direct customer and buyer inquiries.")
         return self
-
-
-class DiscoveredLead(LeadDetails):
-    address: str = Field(default="", max_length=500)
 
 
 class Draft(BaseModel):

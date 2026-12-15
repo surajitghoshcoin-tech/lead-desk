@@ -9,40 +9,40 @@ from starlette.concurrency import run_in_threadpool
 
 from .configs import LeadDetails
 
+SELLER_PROVIDER_PROMPT = (
+    "You represent the property owner and service provider. The lead is a prospective customer, "
+    "property buyer, or patient family. Never write as a buyer or ask to purchase their property/service. "
+)
+
 REAL_ESTATE_PROMPT = (
     "Treat the lead as an individual buyer or investor considering villas, apartments, or other residential property "
     "for their own purchase. Qualify their budget, preferred location, residential property type and buying timeline. "
-    "Write in first person as the direct owner offering villas and apartments with zero brokerage, transparent pricing, "
+    "Write in first person as the direct owner offering villas and apartments with zero brokerage, transparent project pricing, "
     "and zero agent commission. Invite them to schedule a direct site visit with you. "
     "Do not invent listings, prices, purchase intent, or prior contact."
 )
 REAL_ESTATE_MESSAGE = (
-    "Hi, I’m the direct owner offering villas and apartments with transparent pricing, "
+    "Hi, I’m the direct owner offering villas and apartments with transparent project pricing, "
     "zero brokerage, and zero agent commission. If you’re looking to buy, we can arrange a "
     "direct site visit together. Please share your preferred area, budget, and a convenient time."
 )
 
 
-def home_services_message(categories, *, urgent=False, discovered=False,
-                          equipment_requested=False, visit_requested=False):
-    if discovered:
-        opening = ("Hi, if you or a family member needs a nurse, an attendant, a doctor consultation "
-                   "at home, or medical equipment to rent or buy, our team can help.")
-        timing = "We’ll check availability and confirm a home visit or delivery window."
-    else:
-        requested = ", ".join(item.lower() for item in categories) if categories else "care or equipment at home"
-        opening = f"Hi, thanks for getting in touch. We’re here to help you or your family with {requested}."
-        if urgent:
-            opening = "We understand this is time-sensitive. " + opening
-        window = "a home visit or delivery window"
-        if visit_requested and not equipment_requested:
-            window = "a home visit window"
-        elif equipment_requested and not visit_requested:
-            window = "a home delivery window"
-        timing = (f"Once you share your area and when you need help, our scheduling team will "
-                  f"check availability and confirm {window}.")
-        if equipment_requested:
-            timing += " Please tell us whether you’d like to rent or buy the equipment."
+def home_services_message(categories, *, urgent=False, equipment_requested=False, visit_requested=False):
+    requested = ", ".join(item.lower() for item in categories) if categories else (
+        "nursing, an attendant or a doctor visit at home, or medical equipment rental or purchase"
+    )
+    opening = f"Hi, thanks for getting in touch. Our team can help you or your family with {requested}."
+    window = "a home visit or delivery window"
+    if visit_requested and not equipment_requested:
+        window = "a home visit window"
+    elif equipment_requested and not visit_requested:
+        window = "a home delivery window"
+    timing = f"Share your area and when you need help so we can check availability and confirm {window}."
+    if urgent:
+        timing = "We understand this is time-sensitive and will check the earliest available slot. " + timing
+    if equipment_requested:
+        timing += " Please tell us whether you’d like to rent or buy the equipment."
     try:
         phone = LeadDetails.normalize_phone(os.getenv("CARE_SUPPORT_PHONE"))
     except ValueError:

@@ -77,23 +77,19 @@ Use `Authorization: Bearer YOUR_TOKEN`. The webhook token can create leads, and 
 | POST | `/api/webhook/lead` | Submit one JSON lead |
 | POST | `/api/webhook/leads/batch` | Upload B2B CSV or JSON via multipart field `file`, or post JSON / `text/csv` directly |
 | GET | `/api/leads` | Get priority-ordered leads and email availability in the existing `smtp_enabled` field. Optional `vertical` and `status` filters |
-| POST | `/api/leads/discover` | Find and save Indian public business listings using the dashboard token |
+| POST | `/api/leads/public-intake` | Accept a public customer inquiry without a dashboard token |
 | PATCH | `/api/leads/{id}/status` | Set `new`, `qualified`, `contacted`, or `closed` using `{"status":"qualified"}` |
 | POST | `/api/leads/{id}/send-email` | Submit `{"approve":true,"subject":"…","message":"…"}` after reviewing the draft |
 
 `GET /api/health` runs `SELECT 1` and returns HTTP 503 if the database cannot answer. It reports email `provider` (`brevo`, `smtp`, or `null`), `configured`, and `ready`. The email check looks up the active Brevo sender or authenticates to Gmail SMTP without sending a message. Its result is cached for 60 seconds. Email outages leave the HTTP status healthy when the database is available, so lead intake can continue. Sender readiness does not establish inbox delivery or remaining quota.
 
-### Find free leads
+### Capture free buyer leads
 
-Open **Find free leads** and select **All India**, a listed city, or **Other city or state**. All India samples three commercial hubs per search. Each hub uses a roughly 4 km by 4 km bounding box. A state name searches a representative city, and custom cities outside the hub list use Photon to locate a center in India. Results depend on OpenStreetMap coverage and may include fewer listings than requested. Discovery prioritizes listings with public phones or email addresses and also saves named businesses without those tags. Addresses and website status reflect what is published on the map. Each Overpass endpoint has a five-second request deadline, and the Overpass query requests up to four seconds of server processing. The app tries Mail.ru first and overpass-api.de if the primary is unavailable. Qualifying and saving leads happens after the lookup. Contact deduplication uses the existing per-vertical rules. The dashboard links back to the original listing, and email still requires approval. [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) · [Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API) · [Photon](https://github.com/komoot/photon)
+Open **Find free leads** in the dashboard. Copy the public inquiry link or one of the platform-specific templates. Share the link where buyers and service customers can find it. The public form opens at `/?capture=1` and does not load the private dashboard.
 
-Use the dashboard bearer token for `POST /api/leads/discover`. Configure `DASHBOARD_TOKEN` for local discovery as well. Example request body:
+The form sends `name`, `phone`, optional `email`, `service`, `city`, and `notes` to `POST /api/leads/public-intake`. The service selection determines the vertical. The response confirms receipt without returning lead records or indicating whether the contact already exists. It does not send email or WhatsApp automatically.
 
-```json
-{"vertical":"Web design","location":"All India","limit":15}
-```
-
-If the Overpass mirrors fail or return no listings with published contact details, discovery makes one Nominatim search for the selected city or one of the sampled All India hubs. Each fallback samples a keyword for the selected vertical. Discovery deduplicates listings by their OpenStreetMap ID or published contact within each vertical. The public service is for moderate, user-triggered searches, with an application-wide maximum of one request per second and restrictions on systematic querying. Lead Desk reserves a request slot in the shared database before each call. Set `NOMINATIM_SEARCH_URL` to switch to another compatible service that permits your usage. [Public Nominatim Usage Policy](https://operations.osmfoundation.org/policies/nominatim/)
+Every intake validates the name and contact details and rejects competing providers or brokers identified in the name or notes. The public form specifically requires a valid phone number. Contact validation checks format and numbering rules and does not verify ownership. Legacy map-sourced leads and records that fail current validation are hidden from the queue and outreach.
 
 Batch intake accepts 1–10 rows and up to 256 KiB. JSON accepts a list or an object with a `leads` list. CSV example:
 

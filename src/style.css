@@ -112,6 +112,10 @@ dialog::backdrop { background: #1e193e55; }
 .sample-list { display: grid; gap: 6px; margin-top: 13px; }
 .sample-list button { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 11px; padding: 6px 9px; text-align: left; border: 1px solid var(--line); border-radius: 9px; font-weight: 650; font-size: 13px; }
 .sample-list button:hover { background: #f7f4ff; }
+.capture-page { min-height: 100dvh; padding: 32px 16px; display: grid; align-items: start; justify-items: center; }
+.capture-card { width: min(100%, 586px); background: white; border: 1px solid var(--line); border-radius: 16px; }
+.capture-card h1 { margin: 0 0 18px; font-size: clamp(23px, 5vw, 32px); }
+.capture-post { white-space: pre-line; overflow-wrap: anywhere; margin-bottom: 8px; }
 @media (max-width: 920px) {
   .shell { grid-template-columns: 165px minmax(0, 1fr); }
   .sidebar { padding-inline: 10px; }

@@ -1,8 +1,7 @@
 import os
 from datetime import UTC, datetime
-from time import time
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, String, UniqueConstraint, create_engine, select, text
+from sqlalchemy import JSON, DateTime, String, UniqueConstraint, create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -30,32 +29,6 @@ class Lead(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
                                                  default=lambda: datetime.now(UTC))
     data: Mapped[dict] = mapped_column(JSON)
-
-
-class DiscoveryThrottle(Base):
-    __tablename__ = "discovery_throttle"
-
-    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
-    next_at: Mapped[float] = mapped_column(Float)
-
-
-class DiscoveredListing(Base):
-    __tablename__ = "discovered_listings"
-
-    vertical: Mapped[str] = mapped_column(String(24), primary_key=True)
-    source_url: Mapped[str] = mapped_column(String(150), primary_key=True)
-    lead_id: Mapped[int] = mapped_column(ForeignKey("leads.id", ondelete="CASCADE"))
-
-
-def reserve_nominatim_request(factory, duration):
-    now = time()
-    with factory.begin() as db:
-        result = db.execute(text("""
-            INSERT INTO discovery_throttle (provider, next_at) VALUES ('nominatim', :next_at)
-            ON CONFLICT (provider) DO UPDATE SET next_at = excluded.next_at
-            WHERE discovery_throttle.next_at <= :now
-        """), {"now": now, "next_at": now + duration})
-        return result.rowcount == 1
 
 
 def sessions(url=None):
@@ -88,20 +61,13 @@ def sessions(url=None):
     return sessionmaker(engine, expire_on_commit=False)
 
 
-def duplicate(db, lead, source_url=None):
+def duplicate(db, lead):
     statement = select(Lead).where(Lead.vertical == lead.vertical)
     if lead.phone:
         match = db.scalar(statement.where(Lead.phone == lead.phone))
         if match:
             return match
     if lead.email:
-        match = db.scalar(statement.where(Lead.email == lead.email))
-        if match:
-            return match
-    if source_url:
-        listing = db.get(DiscoveredListing, (lead.vertical, source_url))
-        if listing:
-            return db.get(Lead, listing.lead_id)
-        return db.scalar(statement.where(Lead.data["source_url"].as_string() == source_url))
+        return db.scalar(statement.where(Lead.email == lead.email))
     return None
 
