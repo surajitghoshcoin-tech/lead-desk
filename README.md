@@ -2,7 +2,7 @@
 
 Lead Desk is a five-service lead intake, qualification, and outreach dashboard. It uses React, TypeScript, Tailwind CSS, FastAPI, LangGraph, and SQLAlchemy. The workflow drafts outreach for review. Sending requires an operator action.
 
-Cloudflare Pages, Render Free, and Neon Free can host a $0 deployment within their included quotas. Render directs production applications to paid compute. Its Free service sleeps after 15 minutes without traffic, so the first dashboard or webhook request after idle may take about a minute. Treat this as a business pilot with cold starts and quota limits. [Render Free limits](https://render.com/docs/free) · [Cloudflare Pages limits](https://developers.cloudflare.com/pages/platform/limits/) · [Neon pricing](https://neon.com/pricing)
+Cloudflare Pages, Render Free, Neon Free, and Brevo Free can host a $0 pilot within their included quotas. Render advises against production use of Free instances. The backend sleeps after 15 minutes without traffic, so the first dashboard or webhook request after idle may take about a minute. Database health probes also count as database activity. Check Neon compute usage alongside the Render workspace quotas. [Render Free limits](https://render.com/docs/free) · [Cloudflare Pages limits](https://developers.cloudflare.com/pages/platform/limits/) · [Neon pricing](https://neon.com/pricing)
 
 ## Run locally
 
@@ -26,19 +26,20 @@ Open http://localhost:5173 and choose **Test simulator**. Blank AI keys enable d
 
 ## Deploy on Cloudflare Pages, Render Free, and Neon
 
-Push this project to a Git repository with `render.yaml` in its root. Keep `.env` out of Git.
+Push the repository to `origin/main` with `render.yaml` and `.python-version` at the root. Keep `.env` out of Git.
 
-1. **Neon database.** Create a Free PostgreSQL project. Under **Connect**, select the pooled connection and copy the URL, including its TLS query parameters. Save it for Render as `DATABASE_URL`. FastAPI creates the lead table at startup. [Neon connection guide](https://neon.com/docs/connect/connect-from-any-app)
-2. **Render backend.** In the Render Dashboard, select **New → Blueprint**, connect the repository, and confirm the service uses **Free** compute. The Blueprint sets the Python build command to `pip install -r requirements.txt`, the start command to `uvicorn api.index:app --host 0.0.0.0 --port $PORT`, and the health check to `/api/health`. Set the variables below, deploy, and verify `https://YOUR-SERVICE.onrender.com/api/health` returns `{"status":"ok"}`. [Render Blueprints](https://render.com/docs/infrastructure-as-code)
-3. **Cloudflare Pages frontend.** In **Workers & Pages**, create a **Pages** project using **Connect to Git** and choose the same repository. Use the repository root, set the build command to `npm install && npm run build` and the build output directory to `dist`. Set the Production variable `VITE_API_URL` to `https://YOUR-SERVICE.onrender.com`, without an `/api` suffix. Set `NODE_VERSION` to `22.16.0` for a reproducible Node 22 build. Deploy and record the exact Pages URL. The build includes the SPA rewrite and preserves requests for Vite's JavaScript and CSS under `/assets/`. [Pages build configuration](https://developers.cloudflare.com/pages/configuration/build-configuration/) · [Pages redirects](https://developers.cloudflare.com/pages/configuration/redirects/)
-4. **Connect and verify.** Set Render's `ALLOWED_ORIGINS` to the actual Pages origin, such as `https://lead-desk.pages.dev`, and redeploy the backend. Use comma-separated origins if you also use a custom domain or a preview URL. Open the Pages site, enter your `DASHBOARD_TOKEN` under **Dashboard access**, and add a sample through **Test simulator**. Reload the page to confirm the lead persists. Changing `VITE_API_URL` requires a new Pages build.
+1. **Neon database.** Create a Free PostgreSQL project. Under **Connect**, select the branch, database, and role. Enable **Connection pooling** and copy the connection string. Its host should contain `-pooler` and its format should resemble `postgresql://ROLE:PASSWORD@ENDPOINT-pooler.REGION.aws.neon.tech/DATABASE?sslmode=require&channel_binding=require`. Copy the actual URL and retain the query parameters Neon supplies. Use it as Render's `DATABASE_URL`. SQLAlchemy selects psycopg 3 automatically and FastAPI creates the lead table on startup. [Neon pooling](https://neon.com/docs/connect/connection-pooling)
+2. **Render backend.** In the Render Dashboard, select **New → Blueprint**, connect this repository on `main`, and use the root `render.yaml`. Confirm that the web service uses **Free** compute. Set `DATABASE_URL` and `DASHBOARD_TOKEN` at creation. Configure optional variables below in the service's **Environment** tab as needed. Check for a conflicting `PYTHON_VERSION` override on existing services. The root `.python-version` selects Python 3.12. The Blueprint runs `pip install -r requirements.txt` then `uvicorn api.index:app --host 0.0.0.0 --port $PORT` and uses `/api/health` as its health check. After deploying, record the `onrender.com` URL and verify `database.ready` is `true`. [Render Blueprints](https://render.com/docs/infrastructure-as-code) · [Python version](https://render.com/docs/python-version)
+3. **Cloudflare Pages frontend.** In **Workers & Pages**, choose **Create → Pages → Connect to Git**, select the same repository, and set the production branch to `main`. Use the repository root, build command `npm install && npm run build`, and build output directory `dist`. Under Production environment variables, set `NODE_VERSION=22.16.0` and `VITE_API_URL=https://YOUR-SERVICE.onrender.com`, using the exact Render URL without an `/api` suffix. Deploy and copy the actual Pages URL. Vite copies `public/_redirects` into `dist` for direct visits to SPA paths and preserves JavaScript and CSS under `/assets/`. A `VITE_API_URL` change takes effect at the next build. [Pages build configuration](https://developers.cloudflare.com/pages/configuration/build-configuration/) · [Pages redirects](https://developers.cloudflare.com/pages/configuration/redirects/)
+4. **Connect and verify.** Set `FRONTEND_URL` in Render to the exact frontend origin, especially if using a custom domain. HTTPS `*.pages.dev` origins, including project previews, are accepted automatically. Open the Pages site, enter `DASHBOARD_TOKEN` under **Dashboard access**, and add a sample through **Test simulator**. Reload to confirm the lead persists. Also open a nested path directly to verify the SPA receives the request.
 
 | Render variable | Value |
 | --- | --- |
 | `DATABASE_URL` | Required. Pooled Neon connection URL. |
 | `DASHBOARD_TOKEN` | Required for dashboard access. Set a strong random secret and enter it through the dashboard. |
 | `WEBHOOK_TOKEN` | Optional separate ingestion token. |
-| `ALLOWED_ORIGINS` | Exact Pages origin or comma-separated list, with no paths or trailing slashes. Set it to the expected Pages URL initially and update it if Cloudflare assigns a different one. When unset, the API accepts any origin. |
+| `FRONTEND_URL` | Exact HTTPS frontend origin, such as `https://dashboard.example.com`. Use the origin alone. |
+| `ALLOWED_ORIGINS` | Optional comma-separated additional browser origins. Leave blank when you only need `FRONTEND_URL` and the built-in HTTPS `*.pages.dev` rule. |
 | `GEMINI_API_KEY`, `GROQ_API_KEY` | Optional Free-tier provider credentials. Leave both blank for deterministic scoring and drafting. |
 | `BREVO_API_KEY` | Optional Brevo API key for approval-gated HTTPS delivery. |
 | `SENDER_EMAIL` | Required with the Brevo key. Use a sender configured and verified in Brevo. |
@@ -49,9 +50,10 @@ Only `VITE_API_URL` and the build runtime setting belong in Pages. Keep database
 
 ### Enable email delivery on Render Free
 
-1. Create a Brevo Free account, configure your sender and sending domain as required by Brevo, and generate an API key. Free accounts include up to 300 sends per day. Use Brevo for outreach that complies with its sending and consent requirements. [Brevo sender setup and API guide](https://developers.brevo.com/docs/send-a-transactional-email) · [Brevo Free limits](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan)
-2. On Render, set `BREVO_API_KEY`, `SENDER_EMAIL`, and optionally `SENDER_NAME`, then redeploy. Local development can use the same variables in `.env`.
-3. Open a lead with an email address, review the draft, and click **Send email → Approve & Send Email**. FastAPI submits the draft to Brevo over HTTPS on port 443. Check Brevo's transactional logs for delivery status.
+1. Create a Brevo Free account. Open **Settings → Senders, Domains & Dedicated IPs → Domains**, add the domain you use in your From address, and publish the DNS records Brevo provides. Confirm authentication in Brevo. A separately purchased domain would be an additional cost. [Brevo domain authentication](https://help.brevo.com/hc/en-us/articles/12163873383186-Authenticate-your-domain-with-Brevo-Brevo-code-DKIM-DMARC)
+2. Open **Senders → Add a sender**, enter the From name and email, and complete the email verification code if Brevo prompts for one. Confirm the sender is active. Generate an API key under **SMTP & API → API Keys**. Free accounts include up to 300 daily sends. Use approved transactional email for eligible recipients under Brevo's sending rules. [Create a sender](https://help.brevo.com/hc/en-us/articles/208836149-Create-a-new-sender-From-name-and-From-email) · [Brevo API guide](https://developers.brevo.com/docs/send-a-transactional-email) · [Brevo Free limits](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan)
+3. In Render, set `BREVO_API_KEY`, `SENDER_EMAIL` to the active From address, and optionally `SENDER_NAME`. Leave Gmail SMTP variables blank on Render Free. Redeploy and check that `/api/health` reports `email.provider: "brevo"` and `email.ready: true`.
+4. Open a test lead addressed to a mailbox you control. Review the draft and click **Send email → Approve & Send Email**. FastAPI submits it over HTTPS on port 443. Confirm receipt in that inbox and check Brevo's transactional logs.
 
 When `BREVO_API_KEY` is absent, the app uses Gmail SMTP if both SMTP credentials are set. With a Brevo key present, send attempts use Brevo only and require `SENDER_EMAIL`.
 
@@ -71,12 +73,14 @@ Use `Authorization: Bearer YOUR_TOKEN`. The webhook token can create leads, and 
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | API readiness after database startup |
+| GET | `/api/health` | Live database and email provider readiness |
 | POST | `/api/webhook/lead` | Submit one JSON lead |
 | POST | `/api/webhook/leads/batch` | Upload B2B CSV or JSON via multipart field `file`, or post JSON / `text/csv` directly |
 | GET | `/api/leads` | Get priority-ordered leads and email availability in the existing `smtp_enabled` field. Optional `vertical` and `status` filters |
 | PATCH | `/api/leads/{id}/status` | Set `new`, `qualified`, `contacted`, or `closed` using `{"status":"qualified"}` |
 | POST | `/api/leads/{id}/send-email` | Submit `{"approve":true,"subject":"…","message":"…"}` after reviewing the draft |
+
+`GET /api/health` runs `SELECT 1` and returns HTTP 503 if the database cannot answer. It reports email `provider` (`brevo`, `smtp`, or `null`), `configured`, and `ready`. The email check looks up the active Brevo sender or authenticates to Gmail SMTP without sending a message. Its result is cached for 60 seconds. Email outages leave the HTTP status healthy when the database is available, so lead intake can continue. Sender readiness does not establish inbox delivery or remaining quota.
 
 Batch intake accepts 1–10 rows and up to 256 KiB. JSON accepts a list or an object with a `leads` list. CSV example:
 

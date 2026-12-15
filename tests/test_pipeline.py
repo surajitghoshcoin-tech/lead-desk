@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from api.core import llm
 from api.core.audit import audit_website
@@ -13,13 +14,17 @@ from api.core.configs import Draft
 from api.index import create_app
 
 
-@pytest.fixture
-def client(monkeypatch, tmp_path):
+@pytest.fixture(autouse=True)
+def clear_provider_environment(monkeypatch):
     for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "DASHBOARD_TOKEN", "WEBHOOK_TOKEN",
                  "BREVO_API_KEY", "SENDER_EMAIL", "SENDER_NAME",
                  "SMTP_USER", "SMTP_APP_PASSWORD", "VERCEL", "RENDER", "ALLOWED_ORIGINS",
-                 "LANGSMITH_TRACING"):
+                 "FRONTEND_URL", "LANGSMITH_TRACING"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def client(tmp_path):
     with TestClient(create_app(f"sqlite:///{(tmp_path / 'test.sqlite3').as_posix()}")) as client:
         yield client
 
@@ -27,17 +32,22 @@ def client(monkeypatch, tmp_path):
 def test_render_cors_and_dashboard_auth(monkeypatch, tmp_path):
     origin = "https://lead-desk.pages.dev"
     monkeypatch.setenv("RENDER", "true")
-    monkeypatch.delenv("DASHBOARD_TOKEN", raising=False)
-    monkeypatch.setenv("ALLOWED_ORIGINS", f" {origin}, https://preview.example.com ")
+    monkeypatch.setenv("ALLOWED_ORIGINS", " https://preview.example.com ")
+    monkeypatch.setenv("FRONTEND_URL", "https://dashboard.example.com/")
     with TestClient(create_app(f"sqlite:///{(tmp_path / 'cors.sqlite3').as_posix()}")) as client:
         headers = {"Origin": origin, "Access-Control-Request-Method": "PATCH",
                    "Access-Control-Request-Headers": "authorization, content-type"}
         preflight = client.options("/api/leads/1/status", headers=headers)
         assert preflight.status_code == 200
         assert preflight.headers["access-control-allow-origin"] == origin
-        rejected = client.options("/api/leads/1/status", headers={**headers, "Origin": "https://other.example"})
-        assert rejected.status_code == 400
-        assert "access-control-allow-origin" not in rejected.headers
+        for extra in ("https://preview-123.lead-desk.pages.dev", "https://dashboard.example.com",
+                      "https://preview.example.com"):
+            allowed = client.options("/api/leads/1/status", headers={**headers, "Origin": extra})
+            assert allowed.headers["access-control-allow-origin"] == extra
+        for extra in ("https://other.example", "https://lead-desk.pages.dev.other.example"):
+            rejected = client.options("/api/leads/1/status", headers={**headers, "Origin": extra})
+            assert rejected.status_code == 400
+            assert "access-control-allow-origin" not in rejected.headers
         response = client.get("/api/leads", headers={"Origin": origin})
         assert response.status_code == 401
         assert response.headers["access-control-allow-origin"] == origin
@@ -48,6 +58,52 @@ def test_render_cors_and_dashboard_auth(monkeypatch, tmp_path):
         })
         assert response.status_code == 200
         assert response.headers["access-control-allow-origin"] == origin
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_health_checks_brevo_sender_without_sending(client, monkeypatch, active):
+    monkeypatch.setenv("BREVO_API_KEY", "health-test")
+    monkeypatch.setenv("SENDER_EMAIL", "sender@example.com")
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert str(request.url) == "https://api.brevo.com/v3/senders"
+        assert request.headers["api-key"] == "health-test"
+        return httpx.Response(200, json={"senders": [
+            {"email": "other@example.com", "active": True},
+            {"email": "SENDER@example.com", "active": active},
+        ]})
+
+    monkeypatch.setattr("api.core.outreach.httpx.AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
+    for _ in range(2):
+        response = client.get("/api/health")
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": "ok", "database": {"ready": True},
+            "email": {"provider": "brevo", "configured": True, "ready": active},
+        }
+    assert len(requests) == 1
+
+
+def test_health_reports_database_failure_and_smtp_fallback(client, monkeypatch):
+    monkeypatch.setenv("SMTP_USER", "sender@example.com")
+    monkeypatch.setenv("SMTP_APP_PASSWORD", "health-test")
+    monkeypatch.setattr("api.core.outreach.probe_smtp", lambda: True)
+
+    def disconnected(*args):
+        assert str(args[1]) == "SELECT 1"
+        raise OperationalError("SELECT 1", {}, RuntimeError("test disconnect"))
+
+    monkeypatch.setattr(client.app.state.sessions.class_, "scalar", disconnected)
+    response = client.get("/api/health")
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable", "database": {"ready": False},
+        "email": {"provider": "smtp", "configured": True, "ready": True},
+    }
 
 
 def lead(client, vertical, phone="9876543210", **details):
@@ -186,6 +242,7 @@ def test_outreach_and_auth(client, monkeypatch):
     monkeypatch.setenv("WEBHOOK_TOKEN", "webhook")
     monkeypatch.setenv("SMTP_USER", "operator@example.com")
     monkeypatch.setenv("SMTP_APP_PASSWORD", "test")
+    monkeypatch.setattr("api.core.outreach.probe_smtp", lambda: True)
     calls = []
     monkeypatch.setattr("api.core.outreach.send_smtp", lambda *args: calls.append(args))
     dashboard = {"Authorization": "Bearer dashboard"}

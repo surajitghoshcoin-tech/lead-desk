@@ -52,7 +52,7 @@ def sessions(url=None):
         engine = create_engine(url, **options)
         Base.metadata.create_all(engine)
     else:
-        engine = create_engine(url, pool_size=2, max_overflow=2,
+        engine = create_engine(url, pool_size=2, max_overflow=2, pool_timeout=4,
                                connect_args={"connect_timeout": 8}, **options)
         # Serialize first-run schema creation across cold starts.
         from sqlalchemy import text

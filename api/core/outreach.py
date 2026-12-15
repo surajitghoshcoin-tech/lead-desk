@@ -12,10 +12,46 @@ def whatsapp_url(phone, message):
     return f"https://wa.me/{phone[1:]}?text={quote(message, safe='')}" if phone else None
 
 
-def email_ready():
+def email_provider():
     if os.getenv("BREVO_API_KEY"):
+        return "brevo"
+    if os.getenv("SMTP_USER") or os.getenv("SMTP_APP_PASSWORD"):
+        return "smtp"
+    return None
+
+
+def email_ready():
+    provider = email_provider()
+    if provider == "brevo":
         return bool(os.getenv("SENDER_EMAIL"))
-    return bool(os.getenv("SMTP_USER") and os.getenv("SMTP_APP_PASSWORD"))
+    return provider == "smtp" and bool(os.getenv("SMTP_USER") and os.getenv("SMTP_APP_PASSWORD"))
+
+
+async def probe_email():
+    if email_provider() == "brevo":
+        async with httpx.AsyncClient(timeout=2) as client:
+            response = await client.get("https://api.brevo.com/v3/senders",
+                                        headers={"api-key": os.environ["BREVO_API_KEY"]})
+            response.raise_for_status()
+        sender_email = os.environ["SENDER_EMAIL"].casefold()
+        return any(sender.get("active") is True and sender.get("email", "").casefold() == sender_email
+                   for sender in response.json()["senders"])
+    return await run_in_threadpool(probe_smtp)
+
+
+def smtp_connection(timeout):
+    return smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout,
+                            context=ssl.create_default_context())
+
+
+def smtp_login(smtp):
+    smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_APP_PASSWORD"].replace(" ", ""))
+
+
+def probe_smtp():
+    with smtp_connection(timeout=2) as smtp:
+        smtp_login(smtp)
+    return True
 
 
 async def send_email(recipient, subject, body):
@@ -43,8 +79,7 @@ def send_smtp(recipient, subject, body):
     message["To"] = recipient
     message["Subject"] = subject
     message.set_content(body)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10,
-                          context=ssl.create_default_context()) as smtp:
-        smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_APP_PASSWORD"].replace(" ", ""))
+    with smtp_connection(timeout=10) as smtp:
+        smtp_login(smtp)
         smtp.send_message(message)
 

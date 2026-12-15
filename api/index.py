@@ -1,25 +1,28 @@
+import asyncio
 import csv
 import io
 import json
 import os
 import secrets
 from contextlib import asynccontextmanager
+from time import monotonic
 from typing import Annotated, Literal
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from api.core.configs import LeadInput, OUTBOUND, PROTECTED, Status, Vertical
 from api.core.database import Lead, duplicate, sessions
 from api.core.graph import pipeline
-from api.core.outreach import email_ready, send_email, whatsapp_url
+from api.core.outreach import email_provider, email_ready, probe_email, send_email, whatsapp_url
 
 load_dotenv()
 MAX_UPLOAD = 256 * 1024
@@ -102,6 +105,8 @@ def create_app(database_url=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.sessions = await run_in_threadpool(sessions, database_url)
+        app.state.email_check_lock = asyncio.Lock()
+        app.state.email_check = (0.0, False)
         yield
         app.state.sessions.kw["bind"].dispose()
 
@@ -113,9 +118,36 @@ def create_app(database_url=None):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    def database_health():
+        try:
+            with app.state.sessions() as db:
+                return db.scalar(text("SELECT 1")) == 1
+        except SQLAlchemyError:
+            return False
+
+    async def email_health():
+        provider = email_provider()
+        if not email_ready():
+            return {"provider": provider, "configured": False, "ready": False}
+        async with app.state.email_check_lock:
+            expires, ready = app.state.email_check
+            if monotonic() >= expires:
+                try:
+                    async with asyncio.timeout(3):
+                        ready = await probe_email()
+                except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+                    ready = False
+                app.state.email_check = (monotonic() + 60, ready)
+        return {"provider": provider, "configured": True, "ready": ready}
+
     @app.get("/api/health")
-    def health():
-        return {"status": "ok"}
+    async def health():
+        database, email = await asyncio.gather(run_in_threadpool(database_health), email_health())
+        return JSONResponse({
+            "status": "ok" if database else "unavailable",
+            "database": {"ready": database},
+            "email": email,
+        }, status_code=200 if database else 503)
 
     @app.post("/api/webhook/lead", dependencies=[Depends(authorize)])
     async def create_lead(payload: LeadInput):
@@ -231,11 +263,15 @@ def create_app(database_url=None):
             raise HTTPException(502, "Email outcome could not be confirmed. Check provider logs.") from None
         return await run_in_threadpool(finish_email, id, "sent")
 
-    origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")
+    origins = [origin.strip().rstrip("/") for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
                if origin.strip()]
+    frontend = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    if frontend:
+        origins.append(frontend)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
+        allow_origin_regex=r"https://(?:[a-z0-9-]+\.)+pages\.dev",
         allow_methods=["GET", "POST", "PATCH"],
         allow_headers=["Authorization", "Content-Type"],
     )
