@@ -1,23 +1,27 @@
 import asyncio
 import math
+import os
 import random
+import re
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, TypeAdapter
+from starlette.concurrency import run_in_threadpool
 
 from .configs import LeadInput, Vertical
+from .database import reserve_nominatim_request
 
 
 OVERPASS_URLS = (
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass-api.de/api/interpreter",
 )
-REQUEST_HEADERS = {
-    "User-Agent": "LeadDesk/1.0 (+https://lead-desk-alpha.vercel.app)",
-    "Accept": "*/*",
-}
-REQUEST_TIMEOUT = 2
+USER_AGENT = "LeadDesk/1.0 (+https://lead-desk-alpha.vercel.app)"
+REQUEST_HEADERS = {"User-Agent": USER_AGENT}
+OVERPASS_TIMEOUT = 5
+GEOCODING_TIMEOUT = 2
+NOMINATIM_TIMEOUT = 2
 LABELS = {
     "Real estate": Vertical.REAL_ESTATE,
     "Healthcare": Vertical.HEALTHCARE,
@@ -79,6 +83,13 @@ SELECTORS = {
     Vertical.WEB_DESIGN: GENERAL_BUSINESSES,
     Vertical.SOFTWARE_SALES: GENERAL_BUSINESSES,
 }
+SEARCH_KEYWORDS = {
+    Vertical.REAL_ESTATE: "estate agent",
+    Vertical.HEALTHCARE: "clinic",
+    Vertical.HOMECARE: "nursing home",
+    Vertical.WEB_DESIGN: "shop",
+    Vertical.SOFTWARE_SALES: "shop",
+}
 SITE_TAGS = ("website", "contact:website", "url", "contact:url")
 EMAIL = TypeAdapter(EmailStr)
 
@@ -100,8 +111,8 @@ async def location_center(location):
         if hub.casefold() == name.casefold():
             return hub, center
 
-    async with httpx.AsyncClient(headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT) as client:
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+    async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=GEOCODING_TIMEOUT) as client:
+        async with asyncio.timeout(GEOCODING_TIMEOUT):
             response = await client.get("https://photon.komoot.io/api/", params={
                 "q": name, "countrycode": "IN", "limit": 5, "layer": ["city", "locality", "district"],
             })
@@ -141,7 +152,7 @@ def overpass_query(centers, vertical, limit):
         for center in centers
         for key, pattern in SELECTORS[vertical].items()
     )
-    return f'[out:json][timeout:2];\n(\n{businesses}\n);\nout tags {limit * 4};'
+    return f'[out:json][timeout:4];\n(\n{businesses}\n);\nout tags {limit * 4};'
 
 
 def public_contact(tags, keys, normalize):
@@ -157,34 +168,76 @@ def public_contact(tags, keys, normalize):
 
 
 async def fetch_elements(query):
-    async with httpx.AsyncClient(headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT) as client:
+    async with httpx.AsyncClient(timeout=OVERPASS_TIMEOUT) as client:
         for url in OVERPASS_URLS:
             try:
-                async with asyncio.timeout(REQUEST_TIMEOUT):
-                    response = await client.post(url, data={"data": query})
+                async with asyncio.timeout(OVERPASS_TIMEOUT):
+                    response = await client.get(url, params={"data": query}, headers=REQUEST_HEADERS)
                     response.raise_for_status()
                     result = response.json()
-                if isinstance(result, dict) and not result.get("remark") and isinstance(result.get("elements"), list):
+                if (isinstance(result, dict) and not result.get("remark")
+                        and isinstance(result.get("elements"), list) and result["elements"]):
                     return result["elements"]
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code < 500 and exc.response.status_code not in {403, 404, 406, 408, 429}:
-                    raise
-            except (httpx.RequestError, TimeoutError, ValueError):
+            except (httpx.HTTPError, TimeoutError, ValueError):
                 continue
-    raise ValueError("Overpass did not return a complete result.")
+    return []
 
 
-async def discover(payload):
+async def nominatim_elements(factory, vertical, city, limit):
+    url = os.getenv("NOMINATIM_SEARCH_URL") or "https://nominatim.openstreetmap.org/search"
+    # Leave a full second after the request budget, including across serverless instances.
+    if not await run_in_threadpool(reserve_nominatim_request, factory, NOMINATIM_TIMEOUT + 1):
+        raise ValueError("Nominatim fallback is busy.")
+    async with httpx.AsyncClient(timeout=NOMINATIM_TIMEOUT) as client:
+        async with asyncio.timeout(NOMINATIM_TIMEOUT):
+            response = await client.get(url, headers=REQUEST_HEADERS, params={
+                "q": f"{SEARCH_KEYWORDS[vertical]} in {city}, India",
+                "format": "jsonv2", "extratags": 1, "addressdetails": 1, "limit": limit,
+                "countrycodes": "in",
+            })
+            response.raise_for_status()
+            hits = response.json()
+    if not isinstance(hits, list):
+        raise ValueError("Nominatim did not return a result list.")
+
+    elements = []
+    for hit in hits:
+        address = hit.get("address") or {}
+        category = hit.get("category")
+        tags = dict(hit.get("extratags") or {})
+        if category and hit.get("type"):
+            tags.setdefault(category, hit["type"])
+        if address.get("country_code") != "in" or not any(
+            re.search(pattern, tags.get(key, "")) for key, pattern in SELECTORS[vertical].items()
+        ):
+            continue
+        tags["name"] = hit.get("name") or tags.get("name") or ""
+        tags["addr:city"] = address.get("city") or address.get("town") or address.get("village") or city
+        elements.append({"type": hit.get("osm_type"), "id": hit.get("osm_id"), "tags": tags})
+    return elements
+
+
+async def discover(payload, factory):
     vertical = LABELS[payload.vertical]
     nationwide = payload.location.casefold() == "all india"
     if nationwide:
         city = ""
-        centers = [HUBS[hub] for hub in random.sample(tuple(HUBS), 3)]
+        hubs = random.sample(tuple(HUBS), 3)
+        centers = [HUBS[hub] for hub in hubs]
+        fallback_city = hubs[0]
     else:
         city, center = await location_center(payload.location)
         centers = [center]
+        fallback_city = city
     elements = await fetch_elements(overpass_query(centers, vertical, payload.limit))
+    candidates = candidates_from(elements, vertical, city)
+    if candidates:
+        return candidates
+    elements = await nominatim_elements(factory, vertical, fallback_city, payload.limit)
+    return candidates_from(elements, vertical, fallback_city)
 
+
+def candidates_from(elements, vertical, city):
     candidates = []
     for element in elements:
         tags = element.get("tags", {})
@@ -197,7 +250,9 @@ async def discover(payload):
         email = public_contact(tags, ("contact:email", "email"), EMAIL.validate_python)
         if phone or email:
             listing_city = tags.get("addr:city") or city
+            website = next((tags[key] for key in SITE_TAGS if tags.get(key)), "")
             lead = LeadInput(vertical=vertical, name=name, company=name, city=listing_city[:80], phone=phone, email=email,
+                             website=website[:300],
                              notes="Public business listing on OpenStreetMap. Interest and needs are unconfirmed.")
             candidates.append((lead, f"https://www.openstreetmap.org/{element['type']}/{element['id']}"))
     return candidates

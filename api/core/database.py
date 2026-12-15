@@ -1,7 +1,8 @@
 import os
 from datetime import UTC, datetime
+from time import time
 
-from sqlalchemy import JSON, DateTime, String, UniqueConstraint, create_engine, select
+from sqlalchemy import JSON, DateTime, Float, String, UniqueConstraint, create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -31,6 +32,24 @@ class Lead(Base):
     data: Mapped[dict] = mapped_column(JSON)
 
 
+class DiscoveryThrottle(Base):
+    __tablename__ = "discovery_throttle"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    next_at: Mapped[float] = mapped_column(Float)
+
+
+def reserve_nominatim_request(factory, duration):
+    now = time()
+    with factory.begin() as db:
+        result = db.execute(text("""
+            INSERT INTO discovery_throttle (provider, next_at) VALUES ('nominatim', :next_at)
+            ON CONFLICT (provider) DO UPDATE SET next_at = excluded.next_at
+            WHERE discovery_throttle.next_at <= :now
+        """), {"now": now, "next_at": now + duration})
+        return result.rowcount == 1
+
+
 def sessions(url=None):
     if not url:
         url = os.getenv("DATABASE_URL")
@@ -55,7 +74,6 @@ def sessions(url=None):
         engine = create_engine(url, pool_size=2, max_overflow=2, pool_timeout=4,
                                connect_args={"connect_timeout": 8}, **options)
         # Serialize first-run schema creation across cold starts.
-        from sqlalchemy import text
         with engine.begin() as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(58419203)"))
             Base.metadata.create_all(connection)

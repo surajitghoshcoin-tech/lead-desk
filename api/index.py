@@ -157,7 +157,7 @@ def create_app(database_url=None):
         if not os.getenv("DASHBOARD_TOKEN"):
             raise HTTPException(401, "Configure a dashboard token to discover leads.")
         try:
-            candidates = await discover(payload)
+            candidates = await discover(payload, app.state.sessions)
         except LocationNotFound as exc:
             raise HTTPException(422, str(exc)) from exc
         except (httpx.HTTPError, TimeoutError, ValueError) as exc:

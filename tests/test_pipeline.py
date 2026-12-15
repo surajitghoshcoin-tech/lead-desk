@@ -121,15 +121,16 @@ def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch)
 
     def handle(request):
         requests.append(request)
-        assert request.method == "POST"
+        assert request.method == "GET"
         expected_url = ("https://overpass-api.de/api/interpreter" if len(requests) == 2
                         else "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
-        assert str(request.url) == expected_url
+        assert str(request.url.copy_with(query=None)) == expected_url
         assert request.headers["User-Agent"] == "LeadDesk/1.0 (+https://lead-desk-alpha.vercel.app)"
         assert request.headers["Accept"] == "*/*"
-        query = parse_qs(request.content.decode())["data"][0]
+        assert request.extensions["timeout"]["read"] == 5
+        query = request.url.params["data"]
         assert all(f"nwr({bounding_box(HUBS[city])})" in query for city in ("Delhi", "Pune", "Kolkata"))
-        assert "[timeout:2]" in query and "area" not in query and "around" not in query
+        assert "[timeout:4]" in query and "area" not in query and "around" not in query
         assert '["contact:website"!~"."]' in query
         if len(requests) == 1:
             return httpx.Response(406)
@@ -162,6 +163,44 @@ def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch)
     assert workshop["phone"] is None and "OpenStreetMap" in workshop["message"]
     assert workshop["email_state"] == "unsent"
     assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 0, "duplicates": 3}
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_discovery_falls_back_to_published_nominatim_contacts(client, monkeypatch, empty):
+    monkeypatch.setenv("DASHBOARD_TOKEN", "operator")
+    monkeypatch.delenv("NOMINATIM_SEARCH_URL", raising=False)
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.host)
+        assert request.method == "GET"
+        if request.url.host != "nominatim.openstreetmap.org":
+            if empty:
+                return httpx.Response(200, json={"elements": []})
+            return httpx.Response(406 if len(calls) == 1 else 504)
+        assert request.url.params["q"] == "clinic in Kolkata, India"
+        assert request.url.params["format"] == "jsonv2"
+        assert request.url.params["extratags"] == request.url.params["addressdetails"] == "1"
+        clinic = {"osm_type": "node", "category": "amenity", "type": "clinic",
+                  "address": {"country_code": "in", "city": "Kolkata"}}
+        return httpx.Response(200, json=[
+            {**clinic, "osm_id": 10, "name": "Published Clinic",
+             "extratags": {"contact:email": "clinic@example.com", "website": "https://example.com"}},
+            {**clinic, "osm_id": 11, "name": "Unlisted Clinic", "extratags": {}},
+        ])
+
+    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
+    headers = {"Authorization": "Bearer operator"}
+    criteria = {"vertical": "Healthcare", "location": "Kolkata", "limit": 5}
+    response = client.post("/api/leads/discover", json=criteria, headers=headers)
+    assert response.json() == {"added": 1, "duplicates": 0}
+    assert calls == ["maps.mail.ru", "overpass-api.de", "nominatim.openstreetmap.org"]
+    items = client.get("/api/leads", headers=headers).json()["leads"]
+    assert len(items) == 1 and items[0]["email"] == "clinic@example.com"
+    assert items[0]["source_url"] == "https://www.openstreetmap.org/node/10"
+    assert client.post("/api/leads/discover", json=criteria, headers=headers).status_code == 503
+    assert calls.count("nominatim.openstreetmap.org") == 1
 
 
 def test_discovery_custom_location_and_direct_owner_outreach(client):
