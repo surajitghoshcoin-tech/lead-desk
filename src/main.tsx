@@ -114,7 +114,11 @@ function LeadDrawer({ lead, token, smtp, onClose, onUpdate }: {
       {lead.source_url && <p><a className="underline" href={lead.source_url} target="_blank" rel="noreferrer">
         View listing on OpenStreetMap
       </a></p>}
-      <p>{[lead.phone, lead.email].filter(Boolean).join(' · ')}</p>
+      <p>{[lead.phone, lead.email].filter(Boolean).join(' · ') || 'No public phone or email listed.'}</p>
+      {(lead.address || lead.city) && <p>{lead.address || lead.city}</p>}
+      {lead.website_listed !== undefined && <p className="break-all">
+        {lead.website_listed ? 'Website listed · ' + lead.website : 'No website listed on OpenStreetMap.'}
+      </p>}
       <p>{[lead.locality, lead.budget, lead.property_type,
         lead.timeline_days == null ? '' : lead.timeline_days + ' days'].filter(Boolean).join(' · ')}</p>
     </section>

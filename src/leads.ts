@@ -26,6 +26,9 @@ export interface Lead {
   name: string
   company?: string
   source_url?: string
+  address?: string
+  website?: string
+  website_listed?: boolean
   city?: string
   locality?: string
   budget?: string

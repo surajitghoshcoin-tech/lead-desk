@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError
 from api.core import llm
 from api.core.audit import audit_website
 from api.core.configs import Draft, Vertical
-from api.core.discovery import HUBS, bounding_box, location_center, overpass_query
+from api.core.discovery import HUBS, DiscoveryInput, bounding_box, discover, location_center, overpass_query
 from api.index import create_app
 
 
@@ -131,7 +131,8 @@ def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch)
         query = request.url.params["data"]
         assert all(f"nwr({bounding_box(HUBS[city])})" in query for city in ("Delhi", "Pune", "Kolkata"))
         assert "[timeout:4]" in query and "area" not in query and "around" not in query
-        assert '["contact:website"!~"."]' in query
+        assert 'nwr.matches[~"^(email|contact:email|phone|contact:phone)$"~"."]' in query
+        assert "consultancy" in query and ".matches out center" in query
         if len(requests) == 1:
             return httpx.Response(406)
         return httpx.Response(200, json={"elements": [
@@ -141,6 +142,8 @@ def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch)
             {"type": "way", "id": 3, "tags": {"name": "Workshop", "email": "WORKSHOP@example.com"}},
             {"type": "node", "id": 4, "tags": {"name": "Already Online", "email": "web@example.com",
                                               "website": "https://example.com"}},
+            {"type": "node", "id": 5, "lat": 22.553, "lon": 88.353,
+             "tags": {"name": "Local Traders", "addr:street": "Park Street", "addr:housenumber": "42"}},
         ]})
 
     monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
@@ -155,20 +158,28 @@ def test_discovery_saves_indian_businesses_and_deduplicates(client, monkeypatch)
     assert client.post(endpoint, json=criteria, headers={"Authorization": "Bearer ingest-only"}).status_code == 401
     assert client.post(endpoint, json={**criteria, "limit": 26}, headers=operator).status_code == 422
     assert not requests
-    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 1, "duplicates": 2}
+    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 3, "duplicates": 2}
     items = client.get("/api/leads", headers=operator).json()["leads"]
     workshop = next(item for item in items if item["name"] == "Workshop")
     assert workshop["source_url"] == "https://www.openstreetmap.org/node/2"
     assert workshop["city"] == "Pune"
     assert workshop["phone"] is None and "OpenStreetMap" in workshop["message"]
     assert workshop["email_state"] == "unsent"
-    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 0, "duplicates": 3}
+    online = next(item for item in items if item["name"] == "Already Online")
+    assert online["website_listed"] is True and online["website"] == "https://example.com"
+    assert "A website is listed" in online["audit"]["findings"][0]
+    assert items[-1]["name"] == "Local Traders"
+    assert items[-1]["address"] == "42 Park Street, Kolkata"
+    assert items[-1]["phone"] is items[-1]["email"] is None
+    assert items[-1]["website_listed"] is False
+    assert client.post(endpoint, json=criteria, headers=operator).json() == {"added": 0, "duplicates": 5}
 
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_discovery_falls_back_to_published_nominatim_contacts(client, monkeypatch, empty):
     monkeypatch.setenv("DASHBOARD_TOKEN", "operator")
     monkeypatch.delenv("NOMINATIM_SEARCH_URL", raising=False)
+    monkeypatch.setattr("api.core.discovery.random.choice", lambda choices: choices[0])
     calls = []
 
     def handle(request):
@@ -186,7 +197,8 @@ def test_discovery_falls_back_to_published_nominatim_contacts(client, monkeypatc
         return httpx.Response(200, json=[
             {**clinic, "osm_id": 10, "name": "Published Clinic",
              "extratags": {"contact:email": "clinic@example.com", "website": "https://example.com"}},
-            {**clinic, "osm_id": 11, "name": "Unlisted Clinic", "extratags": {}},
+            {**clinic, "osm_id": 11, "name": "Unlisted Clinic", "extratags": {},
+             "display_name": "Unlisted Clinic, Lake Road, Kolkata, West Bengal, India"},
         ])
 
     monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
@@ -194,11 +206,13 @@ def test_discovery_falls_back_to_published_nominatim_contacts(client, monkeypatc
     headers = {"Authorization": "Bearer operator"}
     criteria = {"vertical": "Healthcare", "location": "Kolkata", "limit": 5}
     response = client.post("/api/leads/discover", json=criteria, headers=headers)
-    assert response.json() == {"added": 1, "duplicates": 0}
+    assert response.json() == {"added": 2, "duplicates": 0}
     assert calls == ["maps.mail.ru", "overpass-api.de", "nominatim.openstreetmap.org"]
     items = client.get("/api/leads", headers=headers).json()["leads"]
-    assert len(items) == 1 and items[0]["email"] == "clinic@example.com"
+    assert len(items) == 2 and items[0]["email"] == "clinic@example.com"
     assert items[0]["source_url"] == "https://www.openstreetmap.org/node/10"
+    assert items[1]["phone"] is items[1]["email"] is None
+    assert "Lake Road" in items[1]["address"]
     assert client.post("/api/leads/discover", json=criteria, headers=headers).status_code == 503
     assert calls.count("nominatim.openstreetmap.org") == 1
 
@@ -207,9 +221,37 @@ def test_discovery_custom_location_and_direct_owner_outreach(client):
     city, center = asyncio.run(location_center("West Bengal"))
     assert city == "Kolkata"
     query = overpass_query([center], Vertical.REAL_ESTATE, 5)
-    assert f"nwr({bounding_box(center)})" in query and "estate_agent" in query and "out tags 20;" in query
+    assert f"nwr({bounding_box(center)})" in query and "estate_agent" in query and "out center 10;" in query
+    assert client.post("/api/webhook/lead", json={"name": "No contact", "vertical": "real_estate"}).status_code == 422
     item = lead(client, "real_estate")
     assert "direct owner" in item["message"] and "zero brokerage" in item["message"]
+
+
+@pytest.mark.parametrize(("vertical", "term"), [
+    ("Real estate", "developers"),
+    ("Healthcare", "diagnostic"),
+    ("Homecare", "physiotherap"),
+    ("Web design", "traders"),
+    ("Software sales", "enterprise"),
+])
+def test_discovery_keeps_address_only_when_fallback_is_unavailable(client, monkeypatch, vertical, term):
+    monkeypatch.delenv("NOMINATIM_SEARCH_URL", raising=False)
+
+    def handle(request):
+        if request.url.host == "nominatim.openstreetmap.org":
+            return httpx.Response(503)
+        assert term in request.url.params["data"]
+        return httpx.Response(200, json={"elements": [{
+            "type": "way", "id": 12, "tags": {"name": "Local Business", "addr:full": "8 Lake Road, Kolkata"},
+        }]})
+
+    monkeypatch.setattr("api.core.discovery.httpx.AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(handle)))
+    payload = DiscoveryInput(vertical=vertical, location="Kolkata", limit=5)
+    (business, source), = asyncio.run(discover(payload, client.app.state.sessions))
+    assert business.address == "8 Lake Road, Kolkata" and business.city == "Kolkata"
+    assert business.phone is business.email is None
+    assert source == "https://www.openstreetmap.org/way/12"
 
 
 def test_discovery_geocodes_custom_indian_city(monkeypatch):

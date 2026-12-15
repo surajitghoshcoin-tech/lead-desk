@@ -2,7 +2,7 @@ import os
 from datetime import UTC, datetime
 from time import time
 
-from sqlalchemy import JSON, DateTime, Float, String, UniqueConstraint, create_engine, select, text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, String, UniqueConstraint, create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -37,6 +37,14 @@ class DiscoveryThrottle(Base):
 
     provider: Mapped[str] = mapped_column(String(32), primary_key=True)
     next_at: Mapped[float] = mapped_column(Float)
+
+
+class DiscoveredListing(Base):
+    __tablename__ = "discovered_listings"
+
+    vertical: Mapped[str] = mapped_column(String(24), primary_key=True)
+    source_url: Mapped[str] = mapped_column(String(150), primary_key=True)
+    lead_id: Mapped[int] = mapped_column(ForeignKey("leads.id", ondelete="CASCADE"))
 
 
 def reserve_nominatim_request(factory, duration):
@@ -80,13 +88,20 @@ def sessions(url=None):
     return sessionmaker(engine, expire_on_commit=False)
 
 
-def duplicate(db, lead):
+def duplicate(db, lead, source_url=None):
     statement = select(Lead).where(Lead.vertical == lead.vertical)
     if lead.phone:
         match = db.scalar(statement.where(Lead.phone == lead.phone))
         if match:
             return match
     if lead.email:
-        return db.scalar(statement.where(Lead.email == lead.email))
+        match = db.scalar(statement.where(Lead.email == lead.email))
+        if match:
+            return match
+    if source_url:
+        listing = db.get(DiscoveredListing, (lead.vertical, source_url))
+        if listing:
+            return db.get(Lead, listing.lead_id)
+        return db.scalar(statement.where(Lead.data["source_url"].as_string() == source_url))
     return None
 

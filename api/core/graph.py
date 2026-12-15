@@ -97,9 +97,14 @@ def agent_for(vertical):
     async def agent(state):
         lead = state["lead"]
         discovered = state.get("discovered", False)
-        audit = await audit_website(lead.website) if vertical == Vertical.WEB_DESIGN else None
-        if discovered and audit:
-            audit["findings"] = ["No website is listed in this OpenStreetMap entry."]
+        audit = None
+        if vertical == Vertical.WEB_DESIGN:
+            if discovered:
+                finding = ("A website is listed in this OpenStreetMap entry." if lead.website
+                           else "No website is listed in this OpenStreetMap entry.")
+                audit = {"missing": not lead.website, "findings": [finding]}
+            else:
+                audit = await audit_website(lead.website)
         baseline = web_design(lead, audit) if audit else RULES[vertical](lead)
         if vertical in PROTECTED:
             if discovered:
@@ -108,7 +113,7 @@ def agent_for(vertical):
                         "approved_drafts": [baseline.message]}
             return {"draft": baseline, "audit": audit, "provider": "rules",
                     "approved_drafts": [baseline.message]}
-        fields = lead.model_dump(exclude={"name", "phone", "email", "company", "website"})
+        fields = lead.model_dump(exclude={"name", "phone", "email", "company", "website", "address"})
         if audit:
             fields = {"vertical": vertical, "audit_findings": audit["findings"]}
         messages = [

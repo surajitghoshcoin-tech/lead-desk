@@ -17,7 +17,7 @@ PROTECTED = {Vertical.HEALTHCARE, Vertical.HOMECARE}
 Status = Literal["new", "qualified", "contacted", "closed"]
 
 
-class LeadInput(BaseModel):
+class LeadDetails(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     vertical: Vertical
     name: str = Field(min_length=1, max_length=120)
@@ -52,11 +52,17 @@ class LeadInput(BaseModel):
     def normalize_email(cls, value):
         return value.strip().lower() or None if isinstance(value, str) else value
 
+
+class LeadInput(LeadDetails):
     @model_validator(mode="after")
     def require_contact(self):
         if not (self.phone or self.email):
             raise ValueError("A phone number or email address is required.")
         return self
+
+
+class DiscoveredLead(LeadDetails):
+    address: str = Field(default="", max_length=500)
 
 
 class Draft(BaseModel):

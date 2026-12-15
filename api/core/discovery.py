@@ -9,7 +9,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
-from .configs import LeadInput, Vertical
+from .configs import DiscoveredLead, LeadDetails, Vertical
 from .database import reserve_nominatim_request
 
 
@@ -62,33 +62,46 @@ LOCATION_ALIASES = {
 }
 GENERAL_BUSINESSES = {
     "shop": ".+",
-    "office": "^(advertising_agency|company|construction_company|estate_agent|travel_agent)$",
-    "craft": "^(builder|carpenter|electrician|plumber)$",
+    "office": "^(advertising_agency|agency|company|consulting|construction_company|estate_agent|financial|it|lawyer|logistics|travel_agent|wholesale)$",
+    "craft": "^(builder|carpenter|electrician|plumber|tailor|printer)$",
 }
 SELECTORS = {
     Vertical.REAL_ESTATE: {
-        "office": "^(estate_agent|property_developer|property_management|real_estate|real_estate_investment|construction_company)$",
-        "craft": "^builder$",
+        "office": "^(estate_agent|property_developer|property_management|real_estate|real_estate_investment|construction_company|architect)$",
+        "craft": "^(builder|construction)$",
+        "building": "^apartments$",
     },
     Vertical.HEALTHCARE: {
-        "amenity": "^(clinic|hospital|doctors|dentist)$",
-        "healthcare": "^(clinic|hospital|doctor|dentist|laboratory)$",
+        "amenity": "^(clinic|hospital|doctors|dentist|pharmacy)$",
+        "healthcare": "^(clinic|hospital|doctor|dentist|laboratory|diagnostics|sample_collection|radiology|physiotherapist|rehabilitation)$",
     },
     Vertical.HOMECARE: {
-        "amenity": "^nursing_home$",
+        "amenity": "^(nursing_home|clinic)$",
         "social_facility": "^(nursing_home|assisted_living|group_home)$",
-        "social_facility:for": "(^|;)(senior|elderly)(;|$)",
-        "healthcare": "^(nursing_home|home_care)$",
+        "social_facility:for": "(^|;)(senior|elderly|disabled)(;|$)",
+        "healthcare": "^(nursing_home|home_care|physiotherapist|rehabilitation|occupational_therapist|clinic)$",
     },
     Vertical.WEB_DESIGN: GENERAL_BUSINESSES,
     Vertical.SOFTWARE_SALES: GENERAL_BUSINESSES,
 }
 SEARCH_KEYWORDS = {
-    Vertical.REAL_ESTATE: "estate agent",
-    Vertical.HEALTHCARE: "clinic",
-    Vertical.HOMECARE: "nursing home",
-    Vertical.WEB_DESIGN: "shop",
-    Vertical.SOFTWARE_SALES: "shop",
+    Vertical.REAL_ESTATE: ("real estate", "estate agent", "builders", "developers", "property", "apartments",
+                           "construction company", "architect"),
+    Vertical.HEALTHCARE: ("clinic", "hospital", "dentist", "diagnostic centre", "medical laboratory",
+                          "pharmacy", "radiology centre", "pathology lab"),
+    Vertical.HOMECARE: ("nursing home", "senior care", "physiotherapy", "home health", "clinic",
+                        "assisted living", "rehabilitation centre", "occupational therapy"),
+    Vertical.WEB_DESIGN: ("shop", "consultancy", "agency", "traders", "enterprise", "store",
+                          "print shop", "salon"),
+    Vertical.SOFTWARE_SALES: ("shop", "consultancy", "agency", "traders", "enterprise", "store",
+                              "wholesaler", "logistics company"),
+}
+NAME_PATTERNS = {
+    Vertical.REAL_ESTATE: "real estate|builders?|developers?|propert(y|ies)|apartments?|construction|architect",
+    Vertical.HEALTHCARE: "clinic|hospital|dent(al|ist)|diagnostic|medical lab|pharmacy|radiology|pathology",
+    Vertical.HOMECARE: "nursing|senior care|elder care|physiotherap|home health|clinic|assisted living|rehabilitation|occupational therap",
+    Vertical.WEB_DESIGN: "consultancy|agenc(y|ies)|traders?|enterprise|store|print shop|salon",
+    Vertical.SOFTWARE_SALES: "consultancy|agenc(y|ies)|traders?|enterprise|store|wholesal|logistics",
 }
 SITE_TAGS = ("website", "contact:website", "url", "contact:url")
 EMAIL = TypeAdapter(EmailStr)
@@ -143,16 +156,15 @@ def bounding_box(center):
 
 
 def overpass_query(centers, vertical, limit):
-    no_website = ""
-    if vertical in {Vertical.WEB_DESIGN, Vertical.SOFTWARE_SALES}:
-        no_website = "".join(f'["{tag}"!~"."]' for tag in SITE_TAGS)
-    businesses = "\n".join(
-        f'  nwr({bounding_box(center)})["name"]["{key}"~"{pattern}"]'
-        f'[~"^(email|contact:email|phone|contact:phone)$"~"."]{no_website};'
-        for center in centers
-        for key, pattern in SELECTORS[vertical].items()
+    filters = [f'["name"]["{key}"~"{pattern}"]' for key, pattern in SELECTORS[vertical].items()]
+    filters.append(f'["name"~"{NAME_PATTERNS[vertical]}",i][~"^(office|shop|craft|amenity|healthcare|building)$"~"."]')
+    businesses = "\n".join(f"  nwr({bounding_box(center)}){filterspec};"
+                           for center in centers for filterspec in filters)
+    return (
+        f'[out:json][timeout:4];\n(\n{businesses}\n)->.matches;\n'
+        'nwr.matches[~"^(email|contact:email|phone|contact:phone)$"~"."];\n'
+        f'out center {limit * 2};\n.matches out center {limit * 2};'
     )
-    return f'[out:json][timeout:4];\n(\n{businesses}\n);\nout tags {limit * 4};'
 
 
 def public_contact(tags, keys, normalize):
@@ -191,7 +203,7 @@ async def nominatim_elements(factory, vertical, city, limit):
     async with httpx.AsyncClient(timeout=NOMINATIM_TIMEOUT) as client:
         async with asyncio.timeout(NOMINATIM_TIMEOUT):
             response = await client.get(url, headers=REQUEST_HEADERS, params={
-                "q": f"{SEARCH_KEYWORDS[vertical]} in {city}, India",
+                "q": f"{random.choice(SEARCH_KEYWORDS[vertical])} in {city}, India",
                 "format": "jsonv2", "extratags": 1, "addressdetails": 1, "limit": limit,
                 "countrycodes": "in",
             })
@@ -207,11 +219,15 @@ async def nominatim_elements(factory, vertical, city, limit):
         tags = dict(hit.get("extratags") or {})
         if category and hit.get("type"):
             tags.setdefault(category, hit["type"])
-        if address.get("country_code") != "in" or not any(
-            re.search(pattern, tags.get(key, "")) for key, pattern in SELECTORS[vertical].items()
-        ):
+        name = hit.get("name") or tags.get("name") or ""
+        tagged_business = any(re.search(pattern, tags.get(key, "")) for key, pattern in SELECTORS[vertical].items())
+        named_business = category in {"office", "shop", "craft", "amenity", "healthcare", "building"} and re.search(
+            NAME_PATTERNS[vertical], name, re.IGNORECASE,
+        )
+        if address.get("country_code") != "in" or not (tagged_business or named_business):
             continue
-        tags["name"] = hit.get("name") or tags.get("name") or ""
+        tags["name"] = name
+        tags["addr:full"] = hit.get("display_name") or tags.get("addr:full") or ""
         tags["addr:city"] = address.get("city") or address.get("town") or address.get("village") or city
         elements.append({"type": hit.get("osm_type"), "id": hit.get("osm_id"), "tags": tags})
     return elements
@@ -230,29 +246,39 @@ async def discover(payload, factory):
         centers = [center]
         fallback_city = city
     elements = await fetch_elements(overpass_query(centers, vertical, payload.limit))
-    candidates = candidates_from(elements, vertical, city)
-    if candidates:
-        return candidates
-    elements = await nominatim_elements(factory, vertical, fallback_city, payload.limit)
-    return candidates_from(elements, vertical, fallback_city)
+    candidates = candidates_from(elements, vertical, city, hubs if nationwide else ())
+    if not any(lead.phone or lead.email for lead, _ in candidates):
+        try:
+            elements = await nominatim_elements(factory, vertical, fallback_city, payload.limit)
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            if not candidates:
+                raise
+        else:
+            candidates.extend(candidates_from(elements, vertical, fallback_city))
+    return sorted(candidates, key=lambda candidate: not (candidate[0].phone or candidate[0].email))
 
 
-def candidates_from(elements, vertical, city):
+def candidates_from(elements, vertical, city, hubs=()):
     candidates = []
     for element in elements:
         tags = element.get("tags", {})
         name = tags.get("name", "").strip()[:120]
         if not name or element.get("type") not in {"node", "way", "relation"} or type(element.get("id")) is not int:
             continue
-        if vertical in {Vertical.WEB_DESIGN, Vertical.SOFTWARE_SALES} and any(tags.get(tag) for tag in SITE_TAGS):
-            continue
-        phone = public_contact(tags, ("contact:phone", "phone"), LeadInput.normalize_phone)
+        phone = public_contact(tags, ("contact:phone", "phone"), LeadDetails.normalize_phone)
         email = public_contact(tags, ("contact:email", "email"), EMAIL.validate_python)
-        if phone or email:
-            listing_city = tags.get("addr:city") or city
-            website = next((tags[key] for key in SITE_TAGS if tags.get(key)), "")
-            lead = LeadInput(vertical=vertical, name=name, company=name, city=listing_city[:80], phone=phone, email=email,
-                             website=website[:300],
-                             notes="Public business listing on OpenStreetMap. Interest and needs are unconfirmed.")
-            candidates.append((lead, f"https://www.openstreetmap.org/{element['type']}/{element['id']}"))
+        listing_city = tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:village") or city
+        coordinates = element.get("center", element)
+        if not listing_city and hubs and "lat" in coordinates and "lon" in coordinates:
+            listing_city = min(hubs, key=lambda hub: (HUBS[hub][0] - coordinates["lat"]) ** 2
+                               + (HUBS[hub][1] - coordinates["lon"]) ** 2)
+        street = " ".join(filter(None, (tags.get("addr:housenumber"), tags.get("addr:street") or tags.get("addr:place"))))
+        address_fields = (street, tags.get("addr:suburb"), listing_city,
+                          tags.get("addr:state"), tags.get("addr:postcode"))
+        address = tags.get("addr:full") or ", ".join(dict.fromkeys(filter(None, address_fields)))
+        website = next((tags[key] for key in SITE_TAGS if tags.get(key)), "")
+        lead = DiscoveredLead(vertical=vertical, name=name, company=name, city=listing_city[:80],
+                              address=address[:500], phone=phone, email=email, website=website[:300],
+                              notes="Public business listing on OpenStreetMap. Interest and needs are unconfirmed.")
+        candidates.append((lead, f"https://www.openstreetmap.org/{element['type']}/{element['id']}"))
     return candidates
